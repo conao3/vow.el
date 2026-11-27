@@ -86,23 +86,41 @@ for a vow without blocking Emacs.  A rejected vow signals its reason at
       (message "tick %d" i)))
 #+end_src
 
-=vow-await= must appear directly in the async body.  Using it inside a
-nested lambda signals an error at macro expansion.  A dynamic binding
-made around =vow-await= is in effect only while the async code runs,
-and it is made again when the code resumes.
+=vow-await= cannot appear inside a nested lambda (=mapcar=, =seq-doseq=
+and other forms that take a function) or a cleanup form of
+=unwind-protect=; the macro expansion signals an error for them.  Use
+=dolist=, =dotimes=, =while= or =cl-loop= to await in a loop.
+
+The current buffer is kept across =vow-await=: the code resumes in the
+buffer that was current when it started waiting, and the caller's
+current buffer does not change.  =with-current-buffer=,
+=with-temp-buffer=, =save-current-buffer= and =save-excursion= work
+around =vow-await=.  When the buffer is killed while the code waits,
+=vow-await= signals =vow-buffer-killed=.
+
+A dynamic binding made around =vow-await= is in effect only while the
+async code runs, and it is made again when the code resumes.
 
 ** Edebug
 Instrument async code with =C-u C-M-x= (=edebug-defun=) as usual.
 Stepping continues after each =vow-await= once the awaited vow
-settles, and the local variables keep their values.
+settles.  The execution mode carries over, so =g= and =c= run through
+the awaits to the next breakpoint, and an uncaught error stops at the
+form that signals it.
+
+=e= (=edebug-eval-expression=) reads local variables only before the
+first =vow-await=.  generator.el renames the local variables of the
+async body, so after a resume, read their values from the results
+that Edebug shows while stepping.
 
 ** Errors
-| Error           | Signaled when                                                   |
-|-----------------+-----------------------------------------------------------------|
-| =vow-rejected=  | a vow rejected with a non-error reason is awaited or waited     |
-| =vow-cycle=     | a vow is resolved with itself (the rejection reason)            |
-| =vow-aggregate= | all vows given to =vow-any= are rejected (the rejection reason) |
-| =vow-timeout=   | =vow-wait= times out                                            |
+| Error               | Signaled when                                                   |
+|---------------------+-----------------------------------------------------------------|
+| =vow-rejected=      | a vow rejected with a non-error reason is awaited or waited     |
+| =vow-cycle=         | a vow is resolved with itself (the rejection reason)            |
+| =vow-aggregate=     | all vows given to =vow-any= are rejected (the rejection reason) |
+| =vow-timeout=       | =vow-wait= times out                                            |
+| =vow-buffer-killed= | the buffer of async code was killed while it waited             |
 
 All of them have =vow-error= as a parent.
 

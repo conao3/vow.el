@@ -33,5 +33,9 @@ nix develop --command make check
 - A rejection reason is an error object `(ERROR-SYMBOL . DATA)` when it comes from a signal. `vow--signal` signals it as is, and wraps any other reason in `vow-rejected`.
 - Handlers catch errors with `(debug error)`, so `debug-on-error` still enters the debugger at the signal.
 - The async forms expand into `iter-lambda` from generator.el. `vow-await` yields the awaited value and receives a function that returns the value or signals the reason.
-- Edebug: the async macros use `def-body` in their Edebug specs. `vow--expand` takes the body out of the `edebug-enter` wrapper and runs each generator step through `edebug-enter` again, because `edebug-before` and `edebug-after` work only inside it.
+- `vow--expand` macroexpands the body and `vow--rewrite` rewrites `save-current-buffer` and `save-excursion` around `vow-await` into `unwind-protect` forms, because generator.el cannot yield inside them. It signals an error for `vow-await` inside a nested lambda or a cleanup form of `unwind-protect`.
+- `vow--spawn` runs each step in the buffer where the previous step stopped, inside `save-current-buffer`.
+- A quit in an executor, a handler or async code rejects the vow with `(quit)` and is signaled again, so that `C-g` interrupts `vow-wait` and leaves no vow pending.
+- Edebug: the async macros use `def-body` in their Edebug specs. `vow--expand` takes the body out of the `edebug-enter` wrapper and runs each generator step through `vow--edebug-enter`, because `edebug-before` and `edebug-after` work only inside `edebug-enter`. It carries the execution mode of one step over to the next, because Edebug otherwise starts each fresh entry in `edebug-initial-mode`.
+- Interactive Edebug behavior is checked with `emacs -nw` in tmux: step with SPC past an await, `g` to a breakpoint after several awaits, and an uncaught error.
 - Tests are functions in the lexically bound test file, and the cort forms only call them, because cort evaluates its forms with dynamic binding.
