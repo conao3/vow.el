@@ -250,6 +250,14 @@ Development uses [[https://nixos.org][Nix]] and [[https://github.com/conao3/keg.
   nix fmt                           # Format the Nix files
 #+end_src
 
+To release, run the release workflow on master.  It bumps the version
+in =vow.el= and =flake.nix=, tags =v<version>= and creates the GitHub
+Release.
+
+#+begin_src shell
+  gh workflow run release.yml --ref master -f version_bump=patch
+#+end_src
+
 * License
 #+begin_example
   General Public License Version 3 (GPLv3)
