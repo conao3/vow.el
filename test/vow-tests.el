@@ -572,6 +572,48 @@
               (rejected (vow-suppressed (error "First") (error "Second")))))))
 
 
+;;; Child Emacs
+
+(defun vow-tests--child-value ()
+  (let ((pid (emacs-pid)))
+    (vow-wait (vow-then (vow-async-start (lambda () (list (emacs-pid) (+ 1 2))))
+                        (lambda (result)
+                          (list (/= (car result) pid) (cadr result))))
+              30)))
+
+(defun vow-tests--child-error ()
+  (vow-tests--quietly
+    (vow-tests--outcome (vow-async-start (lambda () (car 1))))))
+
+(defun vow-tests--child-exit ()
+  (vow-tests--quietly
+    (vow-tests--outcome (vow-async-start (lambda () (kill-emacs 3))))))
+
+(defun vow-tests--child-messages ()
+  (let (messages)
+    (list (vow-wait (vow-async-start
+                     (lambda ()
+                       (async-send :step 1)
+                       (async-send :step 2)
+                       'done)
+                     (lambda (message)
+                       (push (plist-get message :step) messages)))
+                    30)
+          (nreverse messages))))
+
+(vow-defun vow-tests--child-await ()
+  (let ((a (vow-await (vow-async-start (lambda () 20))))
+        (b (vow-await (vow-async-start (lambda () 22)))))
+    (+ a b)))
+
+(cort-deftest vow/child
+  '((:equal (vow-tests--child-value) '(t 3))
+    (:equal (vow-tests--child-error) '(rejected (wrong-type-argument listp 1)))
+    (:equal (vow-tests--child-exit) '(rejected (vow-child-failed exit 3)))
+    (:equal (vow-tests--child-messages) '(done (1 2)))
+    (:equal (vow-wait (vow-tests--child-await) 30) 42)))
+
+
 ;;; Edebug
 
 (defconst vow-tests--edebug-source

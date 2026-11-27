@@ -6,7 +6,7 @@
 
 - `vow.el`: the package.
 - `test/vow-tests.el`: tests written with cort. The test file does not provide a feature, as MELPA requires.
-- `Keg`: package recipe and development dependencies for keg.
+- `Keg`: package recipe and development dependencies for keg. The async package is a development dependency because `vow-async-start` requires it at call time.
 - `Makefile`: the build, lint, test, and check targets.
 - `flake.nix`: the development shell (Emacs, GNU Make, keg), `nix run` (Emacs with the package loaded), and `nix fmt`.
 - `.github/workflows/ci.yml`: runs `make check` on every Emacs version in the matrix.
@@ -43,3 +43,4 @@ nix develop --command make check
 - Edebug: the async macros use `def-body` in their Edebug specs. `vow--expand` takes the body out of the `edebug-enter` wrapper and runs each generator step through `vow--edebug-enter`, because `edebug-before` and `edebug-after` work only inside `edebug-enter`. It carries the execution mode of one step over to the next, because Edebug otherwise starts each fresh entry in `edebug-initial-mode`.
 - Interactive Edebug behavior is checked with `emacs -nw` in tmux: step with SPC past an await, `g` to a breakpoint after several awaits, and an uncaught error.
 - Tests are functions in the lexically bound test file, and the cort forms only call them, because cort evaluates its forms with dynamic binding.
+- `vow-async-start` wraps `async-start` of the async package and stays out of `Package-Requires`: it calls `(require 'async)` when it runs. Its sentinel calls `async-when-done`, rejects the vow with the error that `async-when-done` signals for an error in the child, and rejects it with `vow-child-failed` when the child does not exit with code 0. Messages from `async-send` go to ON-MESSAGE and do not settle the vow.

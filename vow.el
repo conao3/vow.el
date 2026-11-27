@@ -58,6 +58,9 @@
 ;; and `vow-stack-new' (`await using' and `AsyncDisposableStack'), and
 ;; `vow-all-keyed' (`Promise.allKeyed', stage 3).
 ;;
+;; `vow-async-start' calls a function in a child Emacs with the async
+;; package and returns a vow for its value.
+;;
 ;; The async forms support Edebug: instrument them with
 ;; `edebug-defun' and stepping continues after each `vow-await'.
 ;; After a resume, `edebug-eval-expression' cannot read the local
@@ -94,6 +97,7 @@ have run.  nil means to do nothing."
 (define-error 'vow-buffer-killed "Buffer of async code was killed" 'vow-error)
 (define-error 'vow-suppressed "An error was suppressed during disposal" 'vow-error)
 (define-error 'vow-disposed "Disposable stack is already disposed" 'vow-error)
+(define-error 'vow-child-failed "Child Emacs failed" 'vow-error)
 
 (cl-defstruct (vow (:constructor vow--make)
                    (:copier nil))
@@ -404,6 +408,45 @@ with an alist of the same keys whose values are outcomes as in
 Dictionary proposal (stage 3)."
   (vow-then (vow-all-settled (mapcar #'cdr alist))
             (lambda (values) (cl-mapcar #'cons (mapcar #'car alist) values))))
+
+;;; Child Emacs
+
+(declare-function async-start "async" (start-func &optional finish-func))
+(declare-function async-when-done "async" (proc &optional change))
+(declare-function async-message-p "async" (value))
+(defvar async-debug)
+
+(defun vow-async-start (function &optional on-message)
+  "Call FUNCTION in a child Emacs and return a vow for its value.
+The child Emacs is started by `async-start' of the async package,
+so FUNCTION and its value must be printable and readable.  The vow
+is rejected with the error FUNCTION signals in the child, or with
+`vow-child-failed' when the child exits abnormally.  ON-MESSAGE,
+when non-nil, is called with each message the child sends with
+`async-send'."
+  (require 'async)
+  (vow-new
+   (lambda (resolve reject)
+     (set-process-sentinel
+      (async-start function
+                   (lambda (result)
+                     (if (async-message-p result)
+                         (when on-message (funcall on-message result))
+                       (funcall resolve result))))
+      (lambda (process event)
+        (condition-case err
+            (progn
+              (async-when-done process event)
+              (unless (or (process-live-p process)
+                          (and (eq (process-status process) 'exit)
+                               (zerop (process-exit-status process))))
+                (let ((buffer (process-buffer process)))
+                  (when (and (buffer-live-p buffer) (not async-debug))
+                    (kill-buffer buffer)))
+                (funcall reject (list 'vow-child-failed
+                                      (process-status process)
+                                      (process-exit-status process)))))
+          (error (funcall reject err))))))))
 
 ;;; Blocking wait
 

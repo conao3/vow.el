@@ -21,7 +21,8 @@ specification, and async/await built on top of them.
   (vow-then (my-fetch-both) (lambda (s) (message "%s" s)))
 #+end_src
 
-vow depends only on Emacs itself.  The async forms are built on the
+vow depends only on Emacs itself, except =vow-async-start=, which
+uses the async package.  The async forms are built on the
 bundled =generator.el=, and they support Edebug.
 
 * Install
@@ -69,6 +70,7 @@ it.
 | =(vow-all-keyed ALIST)=                             | a vow for ALIST with its values awaited                                           |
 | =(vow-all-settled-keyed ALIST)=                     | a vow for ALIST with the outcomes of its values                                   |
 | =(vow-from-async ITEMS &optional FUNCTION)=         | a vow for the list of ITEMS awaited one by one                                    |
+| =(vow-async-start FUNCTION &optional ON-MESSAGE)=  | a vow for the value of FUNCTION called in a child Emacs                           |
 | =(vow-wait VOW &optional TIMEOUT)=                  | the value of VOW, waiting while timers and processes run                          |
 
 ** Async and await
@@ -104,6 +106,31 @@ around =vow-await=.  When the buffer is killed while the code waits,
 
 A dynamic binding made around =vow-await= is in effect only while the
 async code runs, and it is made again when the code resumes.
+
+** Child Emacs
+=vow-async-start= calls a function in a child Emacs with =async-start=
+of the [[https://github.com/jwiegley/emacs-async][async]] package, and returns a vow for its value.  The function
+runs in parallel with Emacs, so heavy work does not block it.  Install
+the async package to use =vow-async-start=; the rest of vow does not
+need it.
+
+#+begin_src emacs-lisp
+  (vow-defun my-count-lines (file)
+    (vow-await
+     (vow-async-start
+      `(lambda ()
+         (with-temp-buffer
+           (insert-file-contents ,file)
+           (count-lines (point-min) (point-max)))))))
+#+end_src
+
+The function and its value pass between the two Emacs as printed
+text, so they must be printable and readable; the function does not
+close over the variables of the parent.  An error signaled in the
+child rejects the vow with that error, and an abnormal exit of the
+child rejects it with =(vow-child-failed STATUS CODE)=.  ON-MESSAGE is
+called with each message the child sends with =async-send=, and the
+vow waits for the value after them.
 
 ** Resources
 =vow-using= is =await using=: it binds resources, runs its body, and
@@ -182,6 +209,7 @@ that Edebug shows while stepping.
 | =vow-buffer-killed= | the buffer of async code was killed while it waited             |
 | =vow-suppressed=    | a disposal failed after another error (the error object)        |
 | =vow-disposed=      | a disposed =vow-stack= is used                                  |
+| =vow-child-failed=  | the child Emacs of =vow-async-start= exits abnormally           |
 
 All of them have =vow-error= as a parent.
 

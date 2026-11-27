@@ -6,4 +6,4 @@
  (vow
   (recipe . (vow :fetcher github :repo "conao3/vow.el"))))
 
-(dev-dependency cort)
+(dev-dependency cort async)

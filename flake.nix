@@ -30,7 +30,10 @@
               filter = path: _: baseNameOf path != "test";
             };
           };
-          emacsWithPackage = emacs.pkgs.withPackages (_: [ pkg ]);
+          emacsWithPackage = emacs.pkgs.withPackages (epkgs: [
+            pkg
+            epkgs.async
+          ]);
         in
         {
           packages.default = pkgs.writeShellApplication {
