@@ -6,16 +6,113 @@
 [[https://github.com/conao3/vow.el/actions/workflows/ci.yml][https://github.com/conao3/vow.el/actions/workflows/ci.yml/badge.svg]]
 
 * Description
-Promises/A+ and async/await.
+vow writes asynchronous Emacs Lisp from top to bottom, without nested
+callbacks.  It provides promises that follow the [[https://promisesaplus.com][Promises/A+]]
+specification, and async/await built on top of them.
+
+#+begin_src emacs-lisp
+  (vow-defun my-fetch-both ()
+    (condition-case err
+        (let ((a (vow-await (my-fetch "a")))   ; my-fetch returns a vow
+              (b (vow-await (my-fetch "b"))))
+          (concat a b))
+      (error (message "failed: %S" err) nil)))
+
+  (vow-then (my-fetch-both) (lambda (s) (message "%s" s)))
+#+end_src
+
+vow depends only on Emacs itself.  The async forms are built on the
+bundled =generator.el=, and they support Edebug.
 
 * Install
+vow requires Emacs 31.1 or later.
+
 #+begin_src emacs-lisp
-  (leaf vow :ensure t)
+  (package-vc-install "https://github.com/conao3/vow.el")
 #+end_src
 
 * Usage
+** Vows
+A vow is =pending=, =fulfilled= or =rejected=, and settles only once.
+Handlers always run asynchronously, in the order they were registered,
+from a job queue drained by a timer.
+
+#+begin_src emacs-lisp
+  (vow-new (lambda (resolve reject)
+             (run-at-time 1 nil resolve "done")))
+
+  (vow-then (vow-delay 1 2)
+            (lambda (value) (* value 10))        ; on fulfilled
+            (lambda (reason) (message "%S" reason))) ; on rejected
+#+end_src
+
+A rejection reason is usually an error object =(ERROR-SYMBOL . DATA)=.
+An error signaled in an executor or a handler rejects the vow with that
+error object.  A handler that returns a vow makes the next vow wait for
+it.
+
+| Function                                            | Returns                                                                           |
+|-----------------------------------------------------+-----------------------------------------------------------------------------------|
+| =(vow-new EXECUTOR)=                                | a vow; EXECUTOR is called with RESOLVE and REJECT                                 |
+| =(vow-with-resolvers)=                              | a list =(VOW RESOLVE REJECT)=                                                     |
+| =(vow-resolved &optional VALUE)=                    | a fulfilled vow, or VALUE itself when it is a vow                                 |
+| =(vow-rejected &optional REASON)=                   | a rejected vow                                                                    |
+| =(vow-delay SECONDS &optional VALUE)=               | a vow fulfilled with VALUE after SECONDS                                          |
+| =(vow-then VOW &optional ON-FULFILLED ON-REJECTED)= | a vow for the result of the handler                                               |
+| =(vow-catch VOW ON-REJECTED)=                       | =(vow-then VOW nil ON-REJECTED)=                                                  |
+| =(vow-finally VOW FUNCTION)=                        | a vow that settles like VOW after FUNCTION runs                                   |
+| =(vow-all VOWS)=                                    | a vow for the list of values; rejects on the first rejection                      |
+| =(vow-all-settled VOWS)=                            | a vow for plists =(:status fulfilled :value V)= or =(:status rejected :reason R)= |
+| =(vow-race VOWS)=                                   | a vow that settles like the first of VOWS to settle                               |
+| =(vow-any VOWS)=                                    | a vow for the first fulfilled value; =(vow-aggregate REASONS)= when all reject    |
+| =(vow-wait VOW &optional TIMEOUT)=                  | the value of VOW, waiting while timers and processes run                          |
+
+** Async and await
+=vow-defun=, =vow-lambda= and =vow-async= define code that returns a vow.
+The code runs at once until its first =vow-await=, and =vow-await= waits
+for a vow without blocking Emacs.  A rejected vow signals its reason at
+=vow-await=, so =condition-case= and =unwind-protect= work as usual.
+
+#+begin_src emacs-lisp
+  (vow-defun my-command ()
+    "Fetch a page and show its length."
+    (interactive)
+    (let ((body (vow-await (my-fetch "https://example.com"))))
+      (message "%d characters" (length body))))
+
+  (vow-async
+    (dotimes (i 3)
+      (vow-await (vow-delay 1))
+      (message "tick %d" i)))
+#+end_src
+
+=vow-await= must appear directly in the async body.  Using it inside a
+nested lambda signals an error at macro expansion.  A dynamic binding
+made around =vow-await= is in effect only while the async code runs,
+and it is made again when the code resumes.
+
+** Edebug
+Instrument async code with =C-u C-M-x= (=edebug-defun=) as usual.
+Stepping continues after each =vow-await= once the awaited vow
+settles, and the local variables keep their values.
+
+** Errors
+| Error           | Signaled when                                                   |
+|-----------------+-----------------------------------------------------------------|
+| =vow-rejected=  | a vow rejected with a non-error reason is awaited or waited     |
+| =vow-cycle=     | a vow is resolved with itself (the rejection reason)            |
+| =vow-aggregate= | all vows given to =vow-any= are rejected (the rejection reason) |
+| =vow-timeout=   | =vow-wait= times out                                            |
+
+All of them have =vow-error= as a parent.
 
 * Customize
+- =vow-drain-limit= (default 1000): the maximum number of jobs that one
+  drain of the job queue runs.  The rest run from the next timer, so
+  that Emacs can redisplay and read input between drains.
+- =vow-unhandled-rejection-function= (default
+  =vow-warn-unhandled-rejection=): the function called with a vow
+  rejected without a rejection handler.  nil turns the report off.
 
 * Contribution
 Development uses [[https://nixos.org][Nix]] and [[https://github.com/conao3/keg.el][keg]].
