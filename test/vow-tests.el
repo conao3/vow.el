@@ -21,14 +21,360 @@
 ;;; Commentary:
 
 ;; Test definitions for `vow'.
+;;
+;; cort evaluates the given forms with dynamic binding, so each case
+;; is written as a function in this lexically bound file and the
+;; cort form only calls it.
 
 
 ;;; Code:
 
 (require 'cort)
+(require 'edebug)
 (require 'vow)
 
-(cort-deftest vow/feature
-  '((:eq (featurep 'vow) t)))
+(defvar vow-tests--dynamic 'global
+  "Variable bound dynamically around `vow-await' in the tests.")
+
+(defun vow-tests--outcome (vow)
+  "Wait for VOW and return (fulfilled VALUE) or (rejected REASON)."
+  (condition-case nil
+      (vow-wait vow 5)
+    (vow-timeout (error "Timed out"))
+    (error nil))
+  (list (vow-state vow) (vow-value vow)))
+
+(defmacro vow-tests--quietly (&rest body)
+  "Run BODY without reporting unhandled rejections."
+  (declare (indent 0))
+  `(let ((vow-unhandled-rejection-function nil))
+     ,@body))
+
+
+;;; Promises/A+
+
+(defun vow-tests--settle-once ()
+  (vow-tests--quietly
+    (list (vow-tests--outcome
+           (vow-new (lambda (resolve reject)
+                      (funcall resolve 1)
+                      (funcall resolve 2)
+                      (funcall reject 'no))))
+          (vow-tests--outcome
+           (vow-new (lambda (resolve reject)
+                      (funcall reject 'no)
+                      (funcall resolve 1))))
+          (vow-tests--outcome
+           (vow-new (lambda (resolve _reject)
+                      (funcall resolve (vow-delay 0.01 'adopted))
+                      (funcall resolve 'ignored)))))))
+
+(defun vow-tests--async-handlers ()
+  (let ((log nil)
+        (vow (vow-resolved 1)))
+    (vow-then vow (lambda (_) (push 'first log)))
+    (vow-then vow (lambda (_) (push 'second log)))
+    (push 'sync log)
+    (vow-wait (vow-then vow (lambda (_) (push 'third log))))
+    (nreverse log)))
+
+(defun vow-tests--order-after-settle ()
+  (let ((log nil))
+    (pcase-let ((`(,vow ,resolve ,_) (vow-with-resolvers)))
+      (vow-then vow (lambda (v) (push (list 'a v) log)))
+      (vow-then vow (lambda (v) (push (list 'b v) log)))
+      (funcall resolve 7)
+      (push 'resolved log)
+      (vow-wait vow)
+      (vow-wait (vow-delay 0))
+      (nreverse log))))
+
+(defun vow-tests--chain ()
+  (vow-tests--outcome
+   (vow-then (vow-then (vow-resolved 1) (lambda (v) (+ v 1)))
+             (lambda (v) (vow-delay 0.01 (* v 10))))))
+
+(defun vow-tests--handler-error ()
+  (vow-tests--quietly
+    (vow-tests--outcome
+     (vow-then (vow-resolved 1) (lambda (_) (error "Boom"))))))
+
+(defun vow-tests--pass-through ()
+  (vow-tests--quietly
+    (list (vow-tests--outcome (vow-then (vow-resolved 1) nil (lambda (_) 'no)))
+          (vow-tests--outcome (vow-then (vow-rejected 'r) (lambda (_) 'no)))
+          (vow-tests--outcome (vow-catch (vow-then (vow-rejected 'r) #'identity)
+                                         (lambda (reason) (list 'caught reason)))))))
+
+(defun vow-tests--cycle ()
+  (vow-tests--quietly
+    (let (next)
+      (setq next (vow-then (vow-resolved 1) (lambda (_) next)))
+      (vow-tests--outcome next))))
+
+(defun vow-tests--executor-error ()
+  (vow-tests--quietly
+    (vow-tests--outcome (vow-new (lambda (_resolve _reject) (car 1))))))
+
+(defun vow-tests--resolved-identity ()
+  (let ((vow (vow-delay 0)))
+    (eq vow (vow-resolved vow))))
+
+(cort-deftest vow/aplus
+  '((:equal (vow-tests--settle-once)
+            '((fulfilled 1) (rejected no) (fulfilled adopted)))
+    (:equal (vow-tests--async-handlers) '(sync first second third))
+    (:equal (vow-tests--order-after-settle) '(resolved (a 7) (b 7)))
+    (:equal (vow-tests--chain) '(fulfilled 20))
+    (:equal (vow-tests--handler-error) '(rejected (error "Boom")))
+    (:equal (vow-tests--pass-through)
+            '((fulfilled 1) (rejected r) (fulfilled (caught r))))
+    (:equal (vow-tests--cycle) '(rejected (vow-cycle)))
+    (:equal (vow-tests--executor-error)
+            '(rejected (wrong-type-argument listp 1)))
+    (:eq (vow-tests--resolved-identity) t)))
+
+
+;;; Finally and combinators
+
+(defun vow-tests--finally ()
+  (vow-tests--quietly
+    (let ((log nil))
+      (list (vow-tests--outcome
+             (vow-finally (vow-resolved 1) (lambda () (push 'ran log) 'ignored)))
+            (vow-tests--outcome
+             (vow-finally (vow-rejected 'r) (lambda () (vow-delay 0.01))))
+            (vow-tests--outcome
+             (vow-finally (vow-resolved 1) (lambda () (error "In finally"))))
+            log))))
+
+(defun vow-tests--all ()
+  (vow-tests--quietly
+    (list (vow-tests--outcome (vow-all (list (vow-delay 0.02 1) 2 (vow-resolved 3))))
+          (vow-tests--outcome (vow-all nil))
+          (vow-tests--outcome (vow-all (list (vow-delay 0.05 1) (vow-rejected 'r)))))))
+
+(defun vow-tests--all-settled ()
+  (vow-tests--quietly
+    (vow-tests--outcome (vow-all-settled (list 1 (vow-rejected 'r))))))
+
+(defun vow-tests--race ()
+  (vow-tests--quietly
+    (list (vow-tests--outcome (vow-race (list (vow-delay 0.05 'slow) (vow-delay 0.01 'fast))))
+          (vow-tests--outcome (vow-race (list (vow-delay 0.05 'slow) (vow-rejected 'r)))))))
+
+(defun vow-tests--any ()
+  (vow-tests--quietly
+    (list (vow-tests--outcome (vow-any (list (vow-rejected 'r) (vow-delay 0.01 'ok))))
+          (vow-tests--outcome (vow-any (list (vow-rejected 'a) (vow-rejected 'b))))
+          (vow-tests--outcome (vow-any nil)))))
+
+(cort-deftest vow/combinators
+  '((:equal (vow-tests--finally)
+            '((fulfilled 1) (rejected r) (rejected (error "In finally")) (ran)))
+    (:equal (vow-tests--all)
+            '((fulfilled (1 2 3)) (fulfilled nil) (rejected r)))
+    (:equal (vow-tests--all-settled)
+            '(fulfilled ((:status fulfilled :value 1)
+                         (:status rejected :reason r))))
+    (:equal (vow-tests--race) '((fulfilled fast) (rejected r)))
+    (:equal (vow-tests--any)
+            '((fulfilled ok) (rejected (vow-aggregate (a b)))
+              (rejected (vow-aggregate nil))))))
+
+
+;;; Waiting, the job queue and unhandled rejections
+
+(defun vow-tests--wait-signals ()
+  (vow-tests--quietly
+    (list (condition-case err (vow-wait (vow-rejected '(arith-error))) (error err))
+          (condition-case err (vow-wait (vow-rejected 'plain)) (error err))
+          (condition-case err (vow-wait (vow-delay 10) 0.05) (error err)))))
+
+(defun vow-tests--wait-process ()
+  (vow-wait
+   (vow-new
+    (lambda (resolve _reject)
+      (let ((output ""))
+        (make-process
+         :name "vow-tests"
+         :command '("echo" "hello")
+         :filter (lambda (_proc string) (setq output (concat output string)))
+         :sentinel (lambda (_proc _event) (funcall resolve output))))))
+   5))
+
+(defun vow-tests--drain-limit ()
+  (let ((vow-drain-limit 10)
+        (count 0))
+    (dotimes (_ 25)
+      (vow--enqueue (lambda () (setq count (1+ count)))))
+    (vow--drain)
+    (let ((first count))
+      (vow-wait (vow-delay 0.05))
+      (list first count))))
+
+(defun vow-tests--unhandled ()
+  (let* ((reported nil)
+         (vow-unhandled-rejection-function
+          (lambda (vow) (push (vow-value vow) reported))))
+    (vow-rejected 'lost)
+    (vow-catch (vow-rejected 'handled) #'ignore)
+    (vow-wait (vow-delay 0.01))
+    reported))
+
+(cort-deftest vow/wait
+  '((:equal (vow-tests--wait-signals)
+            '((arith-error) (vow-rejected plain) (vow-timeout 0.05)))
+    (:equal (vow-tests--wait-process) "hello\n")
+    (:equal (vow-tests--drain-limit) '(10 25))
+    (:equal (vow-tests--unhandled) '(lost))))
+
+
+;;; Async and await
+
+(vow-defun vow-tests--add (a b)
+  "Add A and B after awaiting them."
+  (let ((x (vow-await (vow-delay 0.01 a)))
+        (y (vow-await b)))
+    (+ x y)))
+
+(vow-defun vow-tests--catch ()
+  (condition-case err
+      (vow-await (vow-rejected '(arith-error)))
+    (arith-error (list 'caught err))))
+
+(vow-defun vow-tests--unwind (log)
+  (unwind-protect
+      (progn
+        (vow-await (vow-delay 0.01))
+        (push 'body (car log))
+        (vow-await (vow-rejected '(error "Inside"))))
+    (push 'cleanup (car log))))
+
+(vow-defun vow-tests--loop (items)
+  (let ((sum 0))
+    (dolist (item items)
+      (setq sum (+ sum (vow-await (vow-delay 0 item)))))
+    (while (< sum 100)
+      (setq sum (* 2 (vow-await sum))))
+    sum))
+
+(vow-defun vow-tests--dynamic ()
+  (let ((vow-tests--dynamic 'local))
+    (let ((before vow-tests--dynamic))
+      (vow-await (vow-delay 0.01))
+      (list before vow-tests--dynamic))))
+
+(vow-defun vow-tests--command ()
+  "An async command."
+  (interactive)
+  (vow-await 'done))
+
+(defun vow-tests--unwind-result ()
+  (vow-tests--quietly
+    (let ((log (list nil)))
+      (list (vow-tests--outcome (vow-tests--unwind log)) (car log)))))
+
+(defun vow-tests--dynamic-result ()
+  (let ((vow (vow-tests--dynamic)))
+    (list vow-tests--dynamic (vow-wait vow) vow-tests--dynamic)))
+
+(defun vow-tests--runs-until-first-await ()
+  (let ((log nil))
+    (let ((vow (vow-async
+                 (push 'start log)
+                 (vow-await nil)
+                 (push 'resumed log))))
+      (push 'returned log)
+      (vow-wait vow)
+      (nreverse log))))
+
+(defun vow-tests--lambda ()
+  (let ((fn (vow-lambda (x) (* 3 (vow-await (vow-delay 0 x))))))
+    (vow-wait (funcall fn 5))))
+
+(defun vow-tests--body-error ()
+  (vow-tests--quietly
+    (list (vow-tests--outcome (vow-async (vow-await nil) (car 1)))
+          (vow-tests--outcome (vow-async (vow-await (vow-rejected 'plain)))))))
+
+(defun vow-tests--nested-lambda ()
+  (condition-case err
+      (macroexpand-all '(vow-async (mapcar (lambda (x) (vow-await x)) '(1))))
+    (error err)))
+
+(defun vow-tests--compiled ()
+  (let ((fn (byte-compile
+             '(lambda (x)
+                (vow-async
+                  (condition-case nil
+                      (vow-await (vow-rejected '(arith-error)))
+                    (arith-error (+ x (vow-await (vow-delay 0 1))))))))))
+    (list (compiled-function-p fn) (vow-wait (funcall fn 41)))))
+
+(defun vow-tests--nested-async ()
+  (vow-wait
+   (vow-async
+     (let ((inner (vow-async (* 2 (vow-await (vow-delay 0 3))))))
+       (+ 1 (vow-await inner))))))
+
+(cort-deftest vow/async
+  '((:equal (vow-wait (vow-tests--add 1 2)) 3)
+    (:equal (vow-wait (vow-tests--catch)) '(caught (arith-error)))
+    (:equal (vow-tests--unwind-result)
+            '((rejected (error "Inside")) (cleanup body)))
+    (:equal (vow-wait (vow-tests--loop '(1 2 3))) 192)
+    (:equal (vow-tests--dynamic-result) '(global (local local) global))
+    (:equal (vow-tests--runs-until-first-await) '(start returned resumed))
+    (:equal (vow-tests--lambda) 15)
+    (:equal (vow-tests--body-error)
+            '((rejected (wrong-type-argument listp 1))
+              (rejected (vow-rejected plain))))
+    (:equal (vow-tests--nested-lambda)
+            (list 'error (format-message
+                          "`vow-await' cannot be used inside a nested lambda")))
+    (:equal (vow-tests--compiled) '(t 42))
+    (:equal (vow-tests--nested-async) 7)
+    (:equal (documentation 'vow-tests--add) "Add A and B after awaiting them.")
+    (:eq (commandp 'vow-tests--command) t)))
+
+
+;;; Edebug
+
+(defconst vow-tests--edebug-source
+  "(vow-defun vow-tests--edebugged (a)
+  (let ((x (vow-await (vow-delay 0.01 a))))
+    (condition-case nil
+        (vow-await (vow-rejected '(arith-error)))
+      (arith-error (setq x (1+ x))))
+    (* x 10)))
+(defun vow-tests--edebugged-block ()
+  (vow-async (+ 1 (vow-await (vow-delay 0.01 2)))))
+"
+  "Source of the functions instrumented in the Edebug tests.")
+
+(defun vow-tests--edebug ()
+  (with-temp-buffer
+    (emacs-lisp-mode)
+    (setq-local lexical-binding t)
+    (insert vow-tests--edebug-source)
+    (let ((edebug-all-defs t)
+          (edebug-initial-mode 'Go-nonstop)
+          (inhibit-message t))
+      (goto-char (point-min))
+      (eval-defun nil)
+      (forward-sexp 2)
+      (backward-sexp)
+      (eval-defun nil)
+      (let ((result (vow-wait (vow-tests--edebugged 4) 5))
+            (block (vow-wait (vow-tests--edebugged-block) 5))
+            (counts (get 'vow-tests--edebugged 'edebug-freq-count)))
+        (list result block
+              (and (get 'vow-tests--edebugged 'edebug) t)
+              ;; The last form, evaluated after both awaits, ran once.
+              (aref counts (1- (length counts))))))))
+
+(cort-deftest vow/edebug
+  '((:equal (vow-tests--edebug) '(50 3 t 1))))
 
 ;;; vow-tests.el ends here
