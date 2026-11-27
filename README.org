@@ -133,15 +133,16 @@ need it.
   (vow-defun my-count-lines (file)
     (vow-await
      (vow-async-start
-      `(lambda ()
-         (with-temp-buffer
-           (insert-file-contents ,file)
-           (count-lines (point-min) (point-max)))))))
+      (lambda ()
+        (with-temp-buffer
+          (insert-file-contents file)
+          (count-lines (point-min) (point-max)))))))
 #+end_src
 
 The function and its value pass between the two Emacs as printed
-text, so they must be printable and readable; the function does not
-close over the variables of the parent.  An error signaled in the
+text, so they must be printable and readable.  A closure takes copies
+of the values it captures, and the child cannot change the variables
+of the parent.  An error signaled in the
 child rejects the vow with that error, and an abnormal exit of the
 child rejects it with =(vow-child-failed STATUS CODE)=.  ON-MESSAGE is
 called with each message the child sends with =async-send=, and the
