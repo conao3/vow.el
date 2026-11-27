@@ -3,7 +3,7 @@
 ;; Copyright (C) 2026  Naoya Yamashita
 
 ;; Author: Naoya Yamashita <conao3@gmail.com>
-;; Version: 0.0.1
+;; Version: 0.1.0
 ;; Keywords: lisp, extensions
 ;; Package-Requires: ((emacs "31.1"))
 ;; URL: https://github.com/conao3/vow.el
