@@ -70,7 +70,8 @@ it.
 | =(vow-all-keyed ALIST)=                             | a vow for ALIST with its values awaited                                           |
 | =(vow-all-settled-keyed ALIST)=                     | a vow for ALIST with the outcomes of its values                                   |
 | =(vow-from-async ITEMS &optional FUNCTION)=         | a vow for the list of ITEMS awaited one by one                                    |
-| =(vow-async-start FUNCTION &optional ON-MESSAGE)=  | a vow for the value of FUNCTION called in a child Emacs                           |
+| =(vow-process PROGRAM &rest ARGS)=                  | a vow for the standard output of PROGRAM run with ARGS                            |
+| =(vow-async-start FUNCTION &optional ON-MESSAGE)=   | a vow for the value of FUNCTION called in a child Emacs                           |
 | =(vow-wait VOW &optional TIMEOUT)=                  | the value of VOW, waiting while timers and processes run                          |
 
 ** Async and await
@@ -106,6 +107,20 @@ around =vow-await=.  When the buffer is killed while the code waits,
 
 A dynamic binding made around =vow-await= is in effect only while the
 async code runs, and it is made again when the code resumes.
+
+** Processes
+=vow-process= runs a program asynchronously and returns a vow for its
+standard output.
+
+#+begin_src emacs-lisp
+  (vow-defun my-branch ()
+    (string-trim (vow-await (vow-process "git" "branch" "--show-current"))))
+#+end_src
+
+The vow is fulfilled when the program exits with code 0.  Otherwise
+it is rejected with =(vow-process-failed COMMAND STATUS CODE STDERR)=,
+which keeps the standard error output.  The program runs in
+=default-directory=.
 
 ** Child Emacs
 =vow-async-start= calls a function in a child Emacs with =async-start=
@@ -200,16 +215,17 @@ async body, so after a resume, read their values from the results
 that Edebug shows while stepping.
 
 ** Errors
-| Error               | Signaled when                                                   |
-|---------------------+-----------------------------------------------------------------|
-| =vow-rejected=      | a vow rejected with a non-error reason is awaited or waited     |
-| =vow-cycle=         | a vow is resolved with itself (the rejection reason)            |
-| =vow-aggregate=     | all vows given to =vow-any= are rejected (the rejection reason) |
-| =vow-timeout=       | =vow-wait= times out                                            |
-| =vow-buffer-killed= | the buffer of async code was killed while it waited             |
-| =vow-suppressed=    | a disposal failed after another error (the error object)        |
-| =vow-disposed=      | a disposed =vow-stack= is used                                  |
-| =vow-child-failed=  | the child Emacs of =vow-async-start= exits abnormally           |
+| Error                | Signaled when                                                   |
+|----------------------+-----------------------------------------------------------------|
+| =vow-rejected=       | a vow rejected with a non-error reason is awaited or waited     |
+| =vow-cycle=          | a vow is resolved with itself (the rejection reason)            |
+| =vow-aggregate=      | all vows given to =vow-any= are rejected (the rejection reason) |
+| =vow-timeout=        | =vow-wait= times out                                            |
+| =vow-buffer-killed=  | the buffer of async code was killed while it waited             |
+| =vow-suppressed=     | a disposal failed after another error (the error object)        |
+| =vow-disposed=       | a disposed =vow-stack= is used                                  |
+| =vow-process-failed= | a program run by =vow-process= exits abnormally                 |
+| =vow-child-failed=   | the child Emacs of =vow-async-start= exits abnormally           |
 
 All of them have =vow-error= as a parent.
 

@@ -58,6 +58,7 @@
 ;; and `vow-stack-new' (`await using' and `AsyncDisposableStack'), and
 ;; `vow-all-keyed' (`Promise.allKeyed', stage 3).
 ;;
+;; `vow-process' runs a program and returns a vow for its output, and
 ;; `vow-async-start' calls a function in a child Emacs with the async
 ;; package and returns a vow for its value.
 ;;
@@ -98,6 +99,7 @@ have run.  nil means to do nothing."
 (define-error 'vow-suppressed "An error was suppressed during disposal" 'vow-error)
 (define-error 'vow-disposed "Disposable stack is already disposed" 'vow-error)
 (define-error 'vow-child-failed "Child Emacs failed" 'vow-error)
+(define-error 'vow-process-failed "Process failed" 'vow-error)
 
 (cl-defstruct (vow (:constructor vow--make)
                    (:copier nil))
@@ -408,6 +410,52 @@ with an alist of the same keys whose values are outcomes as in
 Dictionary proposal (stage 3)."
   (vow-then (vow-all-settled (mapcar #'cdr alist))
             (lambda (values) (cl-mapcar #'cons (mapcar #'car alist) values))))
+
+;;; Processes
+
+(defun vow-process (program &rest args)
+  "Run PROGRAM with ARGS and return a vow for its standard output.
+PROGRAM runs asynchronously in `default-directory'.  The vow is
+fulfilled with the output when PROGRAM exits with code 0, and
+rejected with (vow-process-failed COMMAND STATUS CODE STDERR)
+otherwise, where COMMAND is PROGRAM and ARGS and STDERR is the
+standard error output."
+  (vow-new
+   (lambda (resolve reject)
+     (let* ((command (cons program args))
+            (stdout (generate-new-buffer " *vow-process*"))
+            (stderr (generate-new-buffer " *vow-process-stderr*"))
+            process
+            (finish
+             (lambda (&rest _)
+               (let ((errors (get-buffer-process stderr)))
+                 (unless (or (not (buffer-live-p stdout))
+                             (process-live-p process)
+                             (and errors (process-live-p errors)))
+                   (let ((output (with-current-buffer stdout (buffer-string)))
+                         (error-output (with-current-buffer stderr
+                                         (buffer-string)))
+                         (status (process-status process))
+                         (code (process-exit-status process)))
+                     (kill-buffer stdout)
+                     (kill-buffer stderr)
+                     (if (and (eq status 'exit) (zerop code))
+                         (funcall resolve output)
+                       (funcall reject (list 'vow-process-failed command
+                                             status code error-output)))))))))
+       (condition-case err
+           (setq process (make-process :name program
+                                       :buffer stdout
+                                       :stderr stderr
+                                       :command command
+                                       :connection-type 'pipe
+                                       :sentinel finish))
+         (error (let ((errors (get-buffer-process stderr)))
+                  (when errors (delete-process errors)))
+                (kill-buffer stdout)
+                (kill-buffer stderr)
+                (signal (car err) (cdr err))))
+       (set-process-sentinel (get-buffer-process stderr) finish)))))
 
 ;;; Child Emacs
 

@@ -572,6 +572,42 @@
               (rejected (vow-suppressed (error "First") (error "Second")))))))
 
 
+;;; Processes
+
+(defun vow-tests--process-output ()
+  (vow-wait (vow-process "sh" "-c" "printf 'out'; printf 'err' >&2") 10))
+
+(defun vow-tests--process-failure ()
+  (vow-tests--quietly
+    (vow-tests--outcome (vow-process "sh" "-c" "printf 'out'; printf 'bad' >&2; exit 2"))))
+
+(defun vow-tests--process-missing ()
+  (let ((before (length (buffer-list))))
+    (vow-tests--quietly
+      (list (car (cadr (vow-tests--outcome (vow-process "vow-no-such-program"))))
+            (= before (length (buffer-list)))))))
+
+(vow-defun vow-tests--process-await ()
+  (let ((a (vow-await (vow-process "echo" "a")))
+        (b (vow-await (vow-process "echo" "b"))))
+    (concat a b)))
+
+(defun vow-tests--process-buffers ()
+  (let ((before (length (buffer-list))))
+    (vow-wait (vow-all-settled (list (vow-process "true") (vow-process "false")))
+              10)
+    (= before (length (buffer-list)))))
+
+(cort-deftest vow/process
+  '((:equal (vow-tests--process-output) "out")
+    (:equal (vow-tests--process-failure)
+            '(rejected (vow-process-failed ("sh" "-c" "printf 'out'; printf 'bad' >&2; exit 2")
+                                           exit 2 "bad")))
+    (:equal (vow-tests--process-missing) '(file-missing t))
+    (:equal (vow-wait (vow-tests--process-await) 10) "a\nb\n")
+    (:equal (vow-tests--process-buffers) t)))
+
+
 ;;; Child Emacs
 
 (defun vow-tests--child-value ()
