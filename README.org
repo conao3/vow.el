@@ -1,0 +1,38 @@
+#+title: vow.el
+#+author: conao3
+
+[[https://github.com/conao3/vow.el/blob/master/LICENSE][https://img.shields.io/github/license/conao3/vow.el.svg?style=flat-square]]
+[[https://github.com/conao3/vow.el/releases][https://img.shields.io/github/tag/conao3/vow.el.svg?style=flat-square]]
+[[https://github.com/conao3/vow.el/actions/workflows/ci.yml][https://github.com/conao3/vow.el/actions/workflows/ci.yml/badge.svg]]
+
+* Description
+Promises/A+ and async/await.
+
+* Install
+#+begin_src emacs-lisp
+  (leaf vow :ensure t)
+#+end_src
+
+* Usage
+
+* Customize
+
+* Contribution
+Development uses [[https://nixos.org][Nix]] and [[https://github.com/conao3/keg.el][keg]].
+
+#+begin_src shell
+  nix develop                       # Enter the development shell
+  make check                        # Run lint and test
+  nix run                           # Start Emacs with vow loaded
+  nix fmt                           # Format the Nix files
+#+end_src
+
+* License
+#+begin_example
+  General Public License Version 3 (GPLv3)
+  Copyright (c) Naoya Yamashita - https://conao3.com
+  https://github.com/conao3/vow.el/blob/master/LICENSE
+#+end_example
+
+* Author
+- Naoya Yamashita ([[https://github.com/conao3][conao3]])
