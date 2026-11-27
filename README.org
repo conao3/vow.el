@@ -1,6 +1,7 @@
 #+title: vow.el
 #+author: conao3
 
+[[https://elispore.conao3.com/?q=repo:conao3/vow.el][https://img.shields.io/badge/elispore-vow.el-c96442.svg?style=flat-square]]
 [[https://github.com/conao3/vow.el/blob/master/LICENSE][https://img.shields.io/github/license/conao3/vow.el.svg?style=flat-square]]
 [[https://github.com/conao3/vow.el/releases][https://img.shields.io/github/tag/conao3/vow.el.svg?style=flat-square]]
 [[https://github.com/conao3/vow.el/actions/workflows/ci.yml][https://github.com/conao3/vow.el/actions/workflows/ci.yml/badge.svg]]
@@ -29,7 +30,8 @@ bundled =generator.el=, and they support Edebug.
 vow requires Emacs 31.1 or later.
 
 #+begin_src emacs-lisp
-  (package-vc-install "https://github.com/conao3/vow.el")
+  (leaf vow
+    :vc (:url "https://github.com/conao3/vow.el"))
 #+end_src
 
 * Usage
