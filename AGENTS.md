@@ -31,6 +31,10 @@ nix develop --command make check
 
 - Vows follow Promises/A+: they settle once, a vow resolved with another vow adopts its state, and handlers run from the job queue (`vow--enqueue` / `vow--drain`), never synchronously, in registration order.
 - A rejection reason is an error object `(ERROR-SYMBOL . DATA)` when it comes from a signal. `vow--signal` signals it as is, and wraps any other reason in `vow-rejected`.
+- A non-error reason that `vow--signal` wrapped in `vow-rejected` is unwrapped by `vow--reason` when it rejects a vow again, so a reason passes through `vow-await` unchanged, as in ECMAScript.
+- The helpers that the async macros call at expansion time (`vow--yield-p`, `vow--rewrite`, `vow--expand`) are in `eval-and-compile`, because `vow-from-async` uses `vow-async` in the same file.
+- `vow-using` follows the transposition of `await using` in the Explicit Resource Management proposal: it catches the error of the body with `condition-case`, disposes through a `vow-stack`, and signals the final error. It cannot use `unwind-protect`, because generator.el cannot yield in a cleanup form.
+- The ECMAScript features are taken from the TC39 lists of finished proposals (https://github.com/tc39/proposals/blob/main/finished-proposals.md) and active proposals (https://github.com/tc39/proposals). vow includes the finished proposals and the stage 3 proposals.
 - Handlers catch errors with `(debug error)`, so `debug-on-error` still enters the debugger at the signal.
 - The async forms expand into `iter-lambda` from generator.el. `vow-await` yields the awaited value and receives a function that returns the value or signals the reason.
 - `vow--expand` macroexpands the body and `vow--rewrite` rewrites `save-current-buffer` and `save-excursion` around `vow-await` into `unwind-protect` forms, because generator.el cannot yield inside them. It signals an error for `vow-await` inside a nested lambda or a cleanup form of `unwind-protect`.

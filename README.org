@@ -58,6 +58,7 @@ it.
 | =(vow-resolved &optional VALUE)=                    | a fulfilled vow, or VALUE itself when it is a vow                                 |
 | =(vow-rejected &optional REASON)=                   | a rejected vow                                                                    |
 | =(vow-delay SECONDS &optional VALUE)=               | a vow fulfilled with VALUE after SECONDS                                          |
+| =(vow-try FUNCTION &rest ARGS)=                     | a vow for the value of FUNCTION called at once                                    |
 | =(vow-then VOW &optional ON-FULFILLED ON-REJECTED)= | a vow for the result of the handler                                               |
 | =(vow-catch VOW ON-REJECTED)=                       | =(vow-then VOW nil ON-REJECTED)=                                                  |
 | =(vow-finally VOW FUNCTION)=                        | a vow that settles like VOW after FUNCTION runs                                   |
@@ -65,6 +66,9 @@ it.
 | =(vow-all-settled VOWS)=                            | a vow for plists =(:status fulfilled :value V)= or =(:status rejected :reason R)= |
 | =(vow-race VOWS)=                                   | a vow that settles like the first of VOWS to settle                               |
 | =(vow-any VOWS)=                                    | a vow for the first fulfilled value; =(vow-aggregate REASONS)= when all reject    |
+| =(vow-all-keyed ALIST)=                             | a vow for ALIST with its values awaited                                           |
+| =(vow-all-settled-keyed ALIST)=                     | a vow for ALIST with the outcomes of its values                                   |
+| =(vow-from-async ITEMS &optional FUNCTION)=         | a vow for the list of ITEMS awaited one by one                                    |
 | =(vow-wait VOW &optional TIMEOUT)=                  | the value of VOW, waiting while timers and processes run                          |
 
 ** Async and await
@@ -101,6 +105,61 @@ around =vow-await=.  When the buffer is killed while the code waits,
 A dynamic binding made around =vow-await= is in effect only while the
 async code runs, and it is made again when the code resumes.
 
+** Resources
+=vow-using= is =await using=: it binds resources, runs its body, and
+disposes the resources in reverse order when the body ends, normally or
+by an error, awaiting each disposal.  Use it inside async code.
+
+#+begin_src emacs-lisp
+  (vow-defun my-download (url)
+    (vow-using ((buffer (generate-new-buffer " *download*"))
+                (conn (my-open url) #'my-close)) ; a disposer of your own
+      (vow-await (my-read conn buffer))
+      (with-current-buffer buffer (buffer-string))))
+#+end_src
+
+A resource is disposed by the generic function =vow-dispose=, or by the
+disposer given in its binding.  =vow-dispose= kills a buffer, deletes a
+process or an overlay, cancels a timer, and makes a marker point
+nowhere; define a method for your own types.  A nil resource is
+skipped.  When a disposal signals an error, it replaces the error of
+the body, and the error object =(vow-suppressed NEW-ERROR
+PREVIOUS-ERROR)= keeps both.
+
+A =vow-stack= is =AsyncDisposableStack=, for resources that are not
+known in advance.
+
+| Function                                 | Does                                                      |
+|------------------------------------------+-----------------------------------------------------------|
+| =(vow-stack-new)=                        | return a new stack                                        |
+| =(vow-stack-use STACK RESOURCE)=         | register RESOURCE for =vow-dispose= and return it         |
+| =(vow-stack-adopt STACK VALUE FUNCTION)= | register VALUE to be disposed by FUNCTION and return it   |
+| =(vow-stack-defer STACK FUNCTION)=       | register FUNCTION to be called on disposal                |
+| =(vow-stack-move STACK)=                 | move the resources to a new stack and mark STACK disposed |
+| =(vow-stack-dispose STACK)=              | dispose the resources, newest first, and return a vow     |
+| =(vow-stack-disposed STACK)=             | non-nil after STACK was disposed or moved                 |
+
+** ECMAScript correspondence
+vow follows the Promise and async function features of ECMAScript up to
+ECMAScript 2027, and the Await Dictionary proposal at stage 3.
+
+| ECMAScript                                               | Edition | vow                                                 |
+|----------------------------------------------------------+---------+-----------------------------------------------------|
+| =new Promise(executor)=                                  |    2015 | =vow-new=                                           |
+| =Promise.resolve=, =Promise.reject=                      |    2015 | =vow-resolved=, =vow-rejected=                      |
+| =then=, =catch=                                          |    2015 | =vow-then=, =vow-catch=                             |
+| =Promise.all=, =Promise.race=                            |    2015 | =vow-all=, =vow-race=                               |
+| =async function=, =await=                                |    2017 | =vow-defun=, =vow-lambda=, =vow-async=, =vow-await= |
+| =finally=                                                |    2018 | =vow-finally=                                       |
+| =Promise.allSettled=                                     |    2020 | =vow-all-settled=                                   |
+| =Promise.any=, =AggregateError=                          |    2021 | =vow-any=, =vow-aggregate=                          |
+| top-level =await=                                        |    2022 | =vow-wait=                                          |
+| =Promise.withResolvers=                                  |    2024 | =vow-with-resolvers=                                |
+| =Promise.try=                                            |    2025 | =vow-try=                                           |
+| =Array.fromAsync=                                        |    2026 | =vow-from-async=                                    |
+| =await using=, =AsyncDisposableStack=, =SuppressedError= |    2027 | =vow-using=, =vow-stack-new=, =vow-suppressed=      |
+| =Promise.allKeyed=, =Promise.allSettledKeyed=            | stage 3 | =vow-all-keyed=, =vow-all-settled-keyed=            |
+
 ** Edebug
 Instrument async code with =C-u C-M-x= (=edebug-defun=) as usual.
 Stepping continues after each =vow-await= once the awaited vow
@@ -121,6 +180,8 @@ that Edebug shows while stepping.
 | =vow-aggregate=     | all vows given to =vow-any= are rejected (the rejection reason) |
 | =vow-timeout=       | =vow-wait= times out                                            |
 | =vow-buffer-killed= | the buffer of async code was killed while it waited             |
+| =vow-suppressed=    | a disposal failed after another error (the error object)        |
+| =vow-disposed=      | a disposed =vow-stack= is used                                  |
 
 All of them have =vow-error= as a parent.
 
