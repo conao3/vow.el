@@ -259,3 +259,9 @@ Development uses [[https://nixos.org][Nix]] and [[https://github.com/conao3/keg.
 
 * Author
 - Naoya Yamashita ([[https://github.com/conao3][conao3]])
+
+* Related projects
+- [[https://github.com/chuntaro/emacs-promise][emacs-promise]] by chuntaro: Promises/A+ for Emacs.  vow is a rewrite
+  of it.
+- [[https://github.com/chuntaro/emacs-async-await][emacs-async-await]] by chuntaro: async/await for Emacs, built on
+  emacs-promise and [[https://github.com/doublep/iter2][iter2]].
