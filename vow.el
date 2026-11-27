@@ -53,6 +53,11 @@
 ;; around `vow-await' is in effect only while the async code runs, and
 ;; it is made again when the code resumes.
 ;;
+;; vow also provides the later additions of ECMAScript: `vow-try'
+;; (`Promise.try'), `vow-from-async' (`Array.fromAsync'), `vow-using'
+;; and `vow-stack-new' (`await using' and `AsyncDisposableStack'), and
+;; `vow-all-keyed' (`Promise.allKeyed', stage 3).
+;;
 ;; The async forms support Edebug: instrument them with
 ;; `edebug-defun' and stepping continues after each `vow-await'.
 ;; After a resume, `edebug-eval-expression' cannot read the local
@@ -87,6 +92,8 @@ have run.  nil means to do nothing."
 (define-error 'vow-aggregate "All vows were rejected" 'vow-error)
 (define-error 'vow-timeout "Timed out waiting for a vow" 'vow-error)
 (define-error 'vow-buffer-killed "Buffer of async code was killed" 'vow-error)
+(define-error 'vow-suppressed "An error was suppressed during disposal" 'vow-error)
+(define-error 'vow-disposed "Disposable stack is already disposed" 'vow-error)
 
 (cl-defstruct (vow (:constructor vow--make)
                    (:copier nil))
@@ -142,6 +149,14 @@ have run.  nil means to do nothing."
 
 ;;; Settlement
 
+(defun vow--reason (err)
+  "Return the rejection reason for the error object ERR.
+The reason that `vow--signal' wrapped in `vow-rejected' is unwrapped,
+so that a reason passes through `vow-await' unchanged."
+  (if (and (eq (car err) 'vow-rejected) (consp (cdr err)) (null (cddr err)))
+      (cadr err)
+    err))
+
 (defmacro vow--rejecting (reject &rest body)
   "Run BODY and call REJECT with the error object of a signal in it.
 An error is caught with `debug' so that `debug-on-error' still enters
@@ -151,7 +166,7 @@ it still interrupts the command that runs BODY."
   (let ((err (make-symbol "err")))
     `(condition-case ,err
          (progn ,@body)
-       ((debug error) (funcall ,reject ,err))
+       ((debug error) (funcall ,reject (vow--reason ,err)))
        (quit (funcall ,reject ,err)
              (signal (car ,err) (cdr ,err))))))
 
@@ -232,7 +247,7 @@ optional reason.  An error or a quit signaled in EXECUTOR rejects
 the vow, and the quit is signaled again."
   (pcase-let ((`(,vow ,resolve ,reject) (vow-with-resolvers)))
     (vow--rejecting reject
-      (funcall executor resolve reject))
+                    (funcall executor resolve reject))
     vow))
 
 (defun vow-resolved (&optional value)
@@ -249,6 +264,14 @@ When VALUE is a vow, return it as is."
   (let ((vow (vow--make)))
     (vow--settle vow 'rejected reason)
     vow))
+
+(defun vow-try (function &rest args)
+  "Call FUNCTION with ARGS at once and return a vow for its value.
+When FUNCTION returns a vow, the returned vow adopts it, and when it
+signals an error, the returned vow is rejected with it.  This is
+`Promise.try' of ECMAScript 2025."
+  (vow-new (lambda (resolve _reject)
+             (funcall resolve (apply function args)))))
 
 (defun vow-delay (seconds &optional value)
   "Return a vow fulfilled with VALUE after SECONDS."
@@ -273,7 +296,7 @@ settlement of VOW through.  VOW may also be a non-vow value."
          (if (not handler)
              (vow--settle next state value)
            (vow--rejecting (lambda (err) (vow--settle next 'rejected err))
-             (vow--resolve next (funcall handler value)))))))
+                           (vow--resolve next (funcall handler value)))))))
     next))
 
 (defun vow-catch (vow on-rejected)
@@ -364,6 +387,24 @@ When all of VOWS are rejected, it is rejected with the error object
           vows))))))
 
 
+(defun vow-all-keyed (alist)
+  "Return a vow fulfilled with ALIST whose values are awaited.
+ALIST maps keys to vows or values.  The returned vow is fulfilled
+with an alist of the same keys in the same order, and rejected with
+the first rejection.  This is `Promise.allKeyed' of the Await
+Dictionary proposal (stage 3)."
+  (vow-then (vow-all (mapcar #'cdr alist))
+            (lambda (values) (cl-mapcar #'cons (mapcar #'car alist) values))))
+
+(defun vow-all-settled-keyed (alist)
+  "Return a vow fulfilled with the outcomes of the values of ALIST.
+ALIST maps keys to vows or values.  The returned vow is fulfilled
+with an alist of the same keys whose values are outcomes as in
+`vow-all-settled'.  This is `Promise.allSettledKeyed' of the Await
+Dictionary proposal (stage 3)."
+  (vow-then (vow-all-settled (mapcar #'cdr alist))
+            (lambda (values) (cl-mapcar #'cons (mapcar #'car alist) values))))
+
 ;;; Blocking wait
 
 (defun vow-wait (vow &optional timeout)
@@ -421,64 +462,66 @@ step; Edebug uses it to enter the instrumented code again."
                                            (lambda () value)
                                          (lambda () (vow--signal value)))))))
                   (iter-end-of-sequence (funcall resolve (cdr err)))
-                  ((debug error) (funcall reject err))
+                  ((debug error) (funcall reject (vow--reason err)))
                   (quit (funcall reject err)
                         (signal (car err) (cdr err)))))))
       (funcall step nil))
     vow))
 
-(defun vow--yield-p (form)
-  "Return non-nil if the macroexpanded FORM calls `iter-yield'."
-  (pcase form
-    (`(quote . ,_) nil)
-    (`(iter-yield . ,_) t)
-    ((pred consp)
-     (let ((found nil))
-       (while (and (consp form) (not found))
-         (setq found (vow--yield-p (car form)))
-         (setq form (cdr form)))
-       found))))
+(eval-and-compile
+  (defun vow--yield-p (form)
+    "Return non-nil if the macroexpanded FORM calls `iter-yield'."
+    (pcase form
+      (`(quote . ,_) nil)
+      (`(iter-yield . ,_) t)
+      ((pred consp)
+       (let ((found nil))
+         (while (and (consp form) (not found))
+           (setq found (vow--yield-p (car form)))
+           (setq form (cdr form)))
+         found)))))
 
-(defun vow--rewrite (form)
-  "Return the macroexpanded FORM rewritten for generator.el.
+(eval-and-compile
+  (defun vow--rewrite (form)
+    "Return the macroexpanded FORM rewritten for generator.el.
 `save-current-buffer' and `save-excursion' around `vow-await' become
 `unwind-protect' forms that restore the buffer and point, because
 generator.el cannot yield inside them.  Signal an error when
 `vow-await' is inside a nested lambda or a cleanup form of
 `unwind-protect'."
-  (pcase form
-    (`(quote . ,_) form)
-    (`(function (lambda . ,body))
-     (when (vow--yield-p body)
-       (error "`vow-await' cannot be used inside a nested lambda"))
-     form)
-    (`(unwind-protect ,bodyform . ,unwindforms)
-     (when (vow--yield-p unwindforms)
-       (error "`vow-await' cannot be used in a cleanup form of `unwind-protect'"))
-     `(unwind-protect ,(vow--rewrite bodyform) ,@unwindforms))
-    ((and `(save-current-buffer . ,body) (guard (vow--yield-p body)))
-     (let ((buffer (make-symbol "buffer")))
-       `(let ((,buffer (current-buffer)))
-          (unwind-protect
-              (progn ,@(mapcar #'vow--rewrite body))
-            (when (buffer-live-p ,buffer)
-              (set-buffer ,buffer))))))
-    ((and `(save-excursion . ,body) (guard (vow--yield-p body)))
-     (let ((marker (make-symbol "marker")))
-       `(let ((,marker (point-marker)))
-          (unwind-protect
-              (progn ,@(mapcar #'vow--rewrite body))
-            (when (buffer-live-p (marker-buffer ,marker))
-              (set-buffer (marker-buffer ,marker))
-              (goto-char ,marker))
-            (set-marker ,marker nil)))))
-    ((pred consp)
-     (let ((result nil))
-       (while (consp form)
-         (push (vow--rewrite (car form)) result)
-         (setq form (cdr form)))
-       (nconc (nreverse result) form)))
-    (_ form)))
+    (pcase form
+      (`(quote . ,_) form)
+      (`(function (lambda . ,body))
+       (when (vow--yield-p body)
+         (error "`vow-await' cannot be used inside a nested lambda"))
+       form)
+      (`(unwind-protect ,bodyform . ,unwindforms)
+       (when (vow--yield-p unwindforms)
+         (error "`vow-await' cannot be used in a cleanup form of `unwind-protect'"))
+       `(unwind-protect ,(vow--rewrite bodyform) ,@unwindforms))
+      ((and `(save-current-buffer . ,body) (guard (vow--yield-p body)))
+       (let ((buffer (make-symbol "buffer")))
+         `(let ((,buffer (current-buffer)))
+            (unwind-protect
+                (progn ,@(mapcar #'vow--rewrite body))
+              (when (buffer-live-p ,buffer)
+                (set-buffer ,buffer))))))
+      ((and `(save-excursion . ,body) (guard (vow--yield-p body)))
+       (let ((marker (make-symbol "marker")))
+         `(let ((,marker (point-marker)))
+            (unwind-protect
+                (progn ,@(mapcar #'vow--rewrite body))
+              (when (buffer-live-p (marker-buffer ,marker))
+                (set-buffer (marker-buffer ,marker))
+                (goto-char ,marker))
+              (set-marker ,marker nil)))))
+      ((pred consp)
+       (let ((result nil))
+         (while (consp form)
+           (push (vow--rewrite (car form)) result)
+           (setq form (cdr form)))
+         (nconc (nreverse result) form)))
+      (_ form))))
 
 (defvar edebug-execution-mode)
 (defvar edebug-next-execution-mode)
@@ -499,23 +542,24 @@ previous step ended in, so that `g' and `c' go on after
           (edebug-enter name (funcall args) thunk)
         (setq mode edebug-execution-mode)))))
 
-(defun vow--expand (body)
-  "Return a form that runs BODY as async code and returns a vow.
+(eval-and-compile
+  (defun vow--expand (body)
+    "Return a form that runs BODY as async code and returns a vow.
 When Edebug has instrumented BODY, run each step through
 `edebug-enter' so that stepping continues after `vow-await'."
-  (let ((enter nil))
-    (pcase body
-      (`((edebug-enter ',name ,args #'(lambda () . ,forms)))
-       (when (eq (car forms) :closure-dont-trim-context)
-         (setq forms (cdr forms)))
-       (setq body forms)
-       (setq enter `(vow--edebug-enter ',name (lambda () ,args)))))
-    `(vow--spawn
-      (funcall (iter-lambda ()
-                 ,(vow--rewrite
-                   (macroexpand-all (macroexp-progn body)
-                                    macroexpand-all-environment))))
-      ,@(and enter (list enter)))))
+    (let ((enter nil))
+      (pcase body
+        (`((edebug-enter ',name ,args #'(lambda () . ,forms)))
+         (when (eq (car forms) :closure-dont-trim-context)
+           (setq forms (cdr forms)))
+         (setq body forms)
+         (setq enter `(vow--edebug-enter ',name (lambda () ,args)))))
+      `(vow--spawn
+        (funcall (iter-lambda ()
+                              ,(vow--rewrite
+                                (macroexpand-all (macroexp-progn body)
+                                                 macroexpand-all-environment))))
+        ,@(and enter (list enter))))))
 
 (defmacro vow-await (form)
   "Wait for the vow FORM returns and return its value.
@@ -555,6 +599,177 @@ with a docstring, a `declare' form and an `interactive' form."
                            def-body)))
   (pcase-let ((`(,decls . ,body) (macroexp-parse-body body)))
     `(defun ,name ,arglist ,@decls ,(vow--expand body))))
+
+;;; Async sequences
+
+(defun vow-from-async (items &optional function)
+  "Return a vow for the list of the awaited elements of ITEMS.
+ITEMS is a sequence or a generator.el iterator, which is read lazily.
+Each element is awaited before the next one is read.  When FUNCTION
+is non-nil, it is called with each awaited element, and its value is
+awaited and collected instead.  An iterator is closed when the vow
+settles.  This is `Array.fromAsync' of ECMAScript 2026; use
+`vow-all' to await the elements concurrently."
+  (vow-async
+   (let ((iterator (and (functionp items) items))
+         (rest (and (not (functionp items)) (append items nil)))
+         (result nil)
+         (done nil))
+     (unwind-protect
+         (while (not done)
+           (let ((item (cond
+                        (iterator
+                         (condition-case nil
+                             (iter-next iterator)
+                           (iter-end-of-sequence (setq done t) nil)))
+                        (rest (pop rest))
+                        (t (setq done t) nil))))
+             (unless done
+               (let ((value (vow-await item)))
+                 (push (if function (vow-await (funcall function value)) value)
+                       result)))))
+       (when iterator
+         (iter-close iterator)))
+     (nreverse result))))
+
+
+;;; Resource management
+
+(cl-defgeneric vow-dispose (resource)
+  "Release RESOURCE, and return a vow or a value to await.
+`vow-using' and `vow-stack-use' call this.  Define a method for your
+own resource types.  Methods are defined for buffers, processes,
+timers, markers, overlays and `vow-stack'.")
+
+(cl-defmethod vow-dispose ((buffer buffer))
+  "Kill BUFFER when it is live."
+  (when (buffer-live-p buffer)
+    (kill-buffer buffer)))
+
+(cl-defmethod vow-dispose ((process process))
+  "Delete PROCESS."
+  (delete-process process))
+
+(cl-defmethod vow-dispose ((timer timer))
+  "Cancel TIMER."
+  (cancel-timer timer))
+
+(cl-defmethod vow-dispose ((marker marker))
+  "Make MARKER point nowhere."
+  (set-marker marker nil))
+
+(cl-defmethod vow-dispose ((overlay overlay))
+  "Delete OVERLAY."
+  (delete-overlay overlay))
+
+(cl-defstruct (vow-stack (:constructor vow-stack-new)
+                         (:copier nil))
+  "A stack of resources disposed together, like `AsyncDisposableStack'."
+  (-disposers nil :documentation "Functions that dispose resources, newest first.")
+  (disposed nil :documentation "Non-nil after the stack was disposed or moved."))
+
+(defun vow--stack-push (stack disposer)
+  "Push DISPOSER, a function of no arguments, onto STACK."
+  (when (vow-stack-disposed stack)
+    (signal 'vow-disposed (list stack)))
+  (push disposer (vow-stack--disposers stack)))
+
+(defun vow-stack-use (stack resource)
+  "Register RESOURCE on STACK to be disposed by `vow-dispose'.
+A nil RESOURCE is not registered.  Return RESOURCE."
+  (when resource
+    (vow--stack-push stack (lambda () (vow-dispose resource))))
+  resource)
+
+(defun vow-stack-adopt (stack value function)
+  "Register VALUE on STACK to be disposed by calling FUNCTION with it.
+Return VALUE."
+  (vow--stack-push stack (lambda () (funcall function value)))
+  value)
+
+(defun vow-stack-defer (stack function)
+  "Register FUNCTION on STACK to be called with no arguments on disposal."
+  (vow--stack-push stack function)
+  nil)
+
+(defun vow-stack-move (stack)
+  "Return a new stack with the resources of STACK, and mark STACK disposed."
+  (when (vow-stack-disposed stack)
+    (signal 'vow-disposed (list stack)))
+  (let ((new (vow-stack-new)))
+    (setf (vow-stack--disposers new) (vow-stack--disposers stack)
+          (vow-stack--disposers stack) nil
+          (vow-stack-disposed stack) t)
+    new))
+
+(defun vow--stack-close (stack error)
+  "Dispose the resources of STACK, newest first, awaiting each one.
+ERROR is the error object that ended the use of the resources, or
+nil.  Return a vow fulfilled with the final error object or nil.  An
+error in a disposal replaces the previous error, which is kept in
+the error object (vow-suppressed NEW-ERROR PREVIOUS-ERROR)."
+  (let ((disposers (vow-stack--disposers stack)))
+    (setf (vow-stack--disposers stack) nil
+          (vow-stack-disposed stack) t)
+    (named-let next ((disposers disposers) (error error))
+      (if (null disposers)
+          (vow-resolved error)
+        (vow-then (vow-try (car disposers))
+                  (lambda (_) (next (cdr disposers) error))
+                  (lambda (reason)
+                    (next (cdr disposers)
+                          (if error (list 'vow-suppressed reason error) reason))))))))
+
+(defun vow-stack-dispose (stack)
+  "Dispose the resources of STACK, newest first, and return a vow.
+Each disposal is awaited before the next one.  The vow is rejected
+when a disposal fails; see `vow-suppressed'.  Disposing a disposed
+stack does nothing."
+  (if (vow-stack-disposed stack)
+      (vow-resolved nil)
+    (vow-then (vow--stack-close stack nil)
+              (lambda (error) (and error (vow-rejected error))))))
+
+(cl-defmethod vow-dispose ((stack vow-stack))
+  "Dispose the resources of STACK."
+  (vow-stack-dispose stack))
+
+(defun vow--using-finish (value error)
+  "Return VALUE, or signal ERROR when it is non-nil."
+  (if error
+      (vow--signal error)
+    value))
+
+(defmacro vow-using (bindings &rest body)
+  "Bind resources by BINDINGS, run BODY, and dispose the resources.
+Each binding is (VAR INIT) or (VAR INIT DISPOSER).  The resources
+are bound in order like `let*', and when BODY ends, normally or by
+an error, they are disposed in reverse order, awaiting each
+disposal.  A resource is disposed by `vow-dispose', or by calling
+DISPOSER with it; a nil resource is skipped.  An error in a disposal
+replaces the error of BODY, which is kept in `vow-suppressed'.  Use
+this inside async code; it is `await using' of ECMAScript 2027."
+  (declare (indent 1)
+           (debug ((&rest (symbolp form &optional form)) body)))
+  (let ((stack (make-symbol "stack"))
+        (value (make-symbol "value"))
+        (error (make-symbol "error"))
+        (err (make-symbol "err")))
+    `(let ((,stack (vow-stack-new))
+           (,value nil)
+           (,error nil))
+       (condition-case ,err
+           (setq ,value
+                 (let* ,(mapcar
+                         (pcase-lambda (`(,var ,init . ,disposer))
+                           `(,var ,(if disposer
+                                       `(vow-stack-adopt ,stack ,init ,(car disposer))
+                                     `(vow-stack-use ,stack ,init))))
+                         bindings)
+                   ,@body))
+         ((debug error) (setq ,error ,err))
+         (quit (setq ,error ,err)))
+       (vow--using-finish ,value (vow-await (vow--stack-close ,stack ,error))))))
 
 (provide 'vow)
 

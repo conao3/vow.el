@@ -333,7 +333,7 @@
     (:equal (vow-tests--lambda) 15)
     (:equal (vow-tests--body-error)
             '((rejected (wrong-type-argument listp 1))
-              (rejected (vow-rejected plain))))
+              (rejected plain)))
     (:equal (vow-tests--misplaced-await)
             (list (format-message
                    "`vow-await' cannot be used inside a nested lambda")
@@ -431,6 +431,145 @@
     (:eq (vow-tests--killed-buffer) 'vow-buffer-killed)
     (:equal (vow-tests--quit) '(rejected (quit) rejected (quit) 2))
     (:equal (vow-tests--compiled-file) '(t t 42))))
+
+
+;;; Recent ECMAScript additions
+
+(defun vow-tests--try ()
+  (vow-tests--quietly
+    (let ((log nil))
+      (let ((vow (vow-try (lambda (a b) (push 'called log) (+ a b)) 1 2)))
+        (push 'returned log)
+        (list (vow-tests--outcome vow)
+              (vow-tests--outcome (vow-try (lambda () (vow-delay 0 'adopted))))
+              (vow-tests--outcome (vow-try (lambda () (error "Boom"))))
+              (nreverse log))))))
+
+(defun vow-tests--keyed ()
+  (vow-tests--quietly
+    (list (vow-tests--outcome
+           (vow-all-keyed `((shape . ,(vow-delay 0.02 'circle))
+                            (color . red)
+                            (mass . ,(vow-resolved 3)))))
+          (vow-tests--outcome (vow-all-keyed `((a . 1) (b . ,(vow-rejected 'r)))))
+          (vow-tests--outcome (vow-all-keyed nil))
+          (vow-tests--outcome
+           (vow-all-settled-keyed `((a . 1) (b . ,(vow-rejected 'r))))))))
+
+(iter-defun vow-tests--numbers (log)
+  (dotimes (i 3)
+    (push i (car log))
+    (iter-yield (vow-delay 0 i))))
+
+(defun vow-tests--from-async ()
+  (vow-tests--quietly
+    (let* ((log (list nil))
+           (lazy (vow-from-async (vow-tests--numbers log)))
+           (read-before-wait (copy-sequence (car log))))
+      (list (vow-tests--outcome (vow-from-async (list (vow-delay 0.02 1) 2 (vow-resolved 3))))
+            (vow-tests--outcome (vow-from-async [1 2] (lambda (x) (vow-delay 0 (* 10 x)))))
+            (vow-tests--outcome (vow-from-async (list 1 (vow-rejected 'r) 3)))
+            read-before-wait
+            (vow-tests--outcome lazy)
+            (car log)))))
+
+(defun vow-tests--from-async-sequential ()
+  (let ((log nil))
+    (vow-wait
+     (vow-from-async '(2 1)
+                     (lambda (x)
+                       (push (list 'start x) log)
+                       (vow-then (vow-delay (* 0.01 x))
+                                 (lambda (_) (push (list 'end x) log) x)))))
+    (nreverse log)))
+
+(cl-defstruct (vow-tests--resource (:constructor vow-tests--resource-new (name log)))
+  name log)
+
+(cl-defmethod vow-dispose ((resource vow-tests--resource))
+  (let ((log (vow-tests--resource-log resource))
+        (name (vow-tests--resource-name resource)))
+    (vow-then (vow-delay 0.01)
+              (lambda (_)
+                (push name (car log))
+                (when (eq name 'bad)
+                  (error "Dispose %s" name))))))
+
+(vow-defun vow-tests--using (log fail)
+  (vow-using ((a (vow-tests--resource-new 'a log))
+              (none nil)
+              (b (vow-tests--resource-new (if (eq fail 'dispose) 'bad 'b) log))
+              (c 'c-value (lambda (v) (push v (car log)))))
+    (push 'body (car log))
+    (vow-await (vow-delay 0.01))
+    (when (eq fail 'body)
+      (error "Body"))
+    (list a none c)))
+
+(defun vow-tests--using-results ()
+  (vow-tests--quietly
+    (mapcar (lambda (fail)
+              (let* ((log (list nil))
+                     (outcome (vow-tests--outcome (vow-tests--using log fail))))
+                (list (car outcome)
+                      (if (eq (car outcome) 'fulfilled)
+                          (length (cadr outcome))
+                        (cadr outcome))
+                      (reverse (car log)))))
+            '(nil body dispose))))
+
+(defun vow-tests--using-buffer ()
+  (let (buffer)
+    (vow-wait
+     (vow-async
+       (vow-using ((b (generate-new-buffer " vow-tests-using")))
+         (setq buffer b)
+         (vow-await nil)
+         (buffer-live-p b))))
+    (buffer-live-p buffer)))
+
+(defun vow-tests--stack ()
+  (vow-tests--quietly
+    (let* ((log (list nil))
+           (stack (vow-stack-new)))
+      (vow-stack-use stack (vow-tests--resource-new 'used log))
+      (vow-stack-adopt stack 'adopted (lambda (v) (push v (car log))))
+      (vow-stack-defer stack (lambda () (push 'deferred (car log))))
+      (let* ((moved (vow-stack-move stack))
+             (moved-outcome (vow-tests--outcome (vow-stack-dispose moved))))
+        (list moved-outcome
+              (reverse (car log))
+              (vow-stack-disposed stack)
+              (condition-case err (vow-stack-defer stack #'ignore) (error (car err)))
+              (vow-tests--outcome (vow-stack-dispose moved))
+              (let ((failing (vow-stack-new)))
+                (vow-stack-defer failing (lambda () (error "First")))
+                (vow-stack-defer failing (lambda () (vow-rejected '(error "Second"))))
+                (vow-tests--outcome (vow-stack-dispose failing))))))))
+
+(cort-deftest vow/recent
+  '((:equal (vow-tests--try)
+            '((fulfilled 3) (fulfilled adopted) (rejected (error "Boom"))
+              (called returned)))
+    (:equal (vow-tests--keyed)
+            '((fulfilled ((shape . circle) (color . red) (mass . 3)))
+              (rejected r)
+              (fulfilled nil)
+              (fulfilled ((a :status fulfilled :value 1)
+                          (b :status rejected :reason r)))))
+    (:equal (vow-tests--from-async)
+            '((fulfilled (1 2 3)) (fulfilled (10 20)) (rejected r)
+              (0) (fulfilled (0 1 2)) (2 1 0)))
+    (:equal (vow-tests--from-async-sequential)
+            '((start 2) (end 2) (start 1) (end 1)))
+    (:equal (vow-tests--using-results)
+            '((fulfilled 3 (body c-value b a))
+              (rejected (error "Body") (body c-value b a))
+              (rejected (error "Dispose bad") (body c-value bad a))))
+    (:eq (vow-tests--using-buffer) nil)
+    (:equal (vow-tests--stack)
+            '((fulfilled nil) (deferred adopted used) t vow-disposed (fulfilled nil)
+              (rejected (vow-suppressed (error "First") (error "Second")))))))
 
 
 ;;; Edebug
