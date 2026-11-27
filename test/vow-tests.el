@@ -298,10 +298,14 @@
     (list (vow-tests--outcome (vow-async (vow-await nil) (car 1)))
           (vow-tests--outcome (vow-async (vow-await (vow-rejected 'plain)))))))
 
-(defun vow-tests--nested-lambda ()
-  (condition-case err
-      (macroexpand-all '(vow-async (mapcar (lambda (x) (vow-await x)) '(1))))
-    (error err)))
+(defun vow-tests--misplaced-await ()
+  (mapcar (lambda (form)
+            (condition-case err
+                (progn (macroexpand-all form) 'expanded)
+              (error (cadr err))))
+          '((vow-async (mapcar (lambda (x) (vow-await x)) '(1)))
+            (vow-async (unwind-protect nil (vow-await 1)))
+            (vow-async (vow-await 1) (lambda () 'no-await)))))
 
 (defun vow-tests--compiled ()
   (let ((fn (byte-compile
@@ -330,13 +334,103 @@
     (:equal (vow-tests--body-error)
             '((rejected (wrong-type-argument listp 1))
               (rejected (vow-rejected plain))))
-    (:equal (vow-tests--nested-lambda)
-            (list 'error (format-message
-                          "`vow-await' cannot be used inside a nested lambda")))
+    (:equal (vow-tests--misplaced-await)
+            (list (format-message
+                   "`vow-await' cannot be used inside a nested lambda")
+                  (format-message
+                   "`vow-await' cannot be used in a cleanup form of `unwind-protect'")
+                  'expanded))
     (:equal (vow-tests--compiled) '(t 42))
     (:equal (vow-tests--nested-async) 7)
     (:equal (documentation 'vow-tests--add) "Add A and B after awaiting them.")
     (:eq (commandp 'vow-tests--command) t)))
+
+
+;;; Buffers, quits and byte-compiled files
+
+(defun vow-tests--buffers ()
+  (let ((a (get-buffer-create " vow-tests-a"))
+        (b (get-buffer-create " vow-tests-b"))
+        (log nil))
+    (unwind-protect
+        (with-current-buffer b
+          (let ((vow (with-current-buffer a
+                       (vow-async
+                         (push (buffer-name) log)
+                         (vow-await (vow-delay 0.01))
+                         (push (buffer-name) log)
+                         (with-temp-buffer
+                           (insert "temp")
+                           (vow-await nil)
+                           (push (buffer-string) log))
+                         (save-excursion
+                           (set-buffer b)
+                           (vow-await nil)
+                           (push (buffer-name) log))
+                         (buffer-name)))))
+            (push (list 'caller (buffer-name)) log)
+            (let ((result (vow-wait vow 5)))
+              (push (list 'caller (buffer-name)) log)
+              (push result log))
+            (nreverse log)))
+      (kill-buffer a)
+      (kill-buffer b))))
+
+(defun vow-tests--killed-buffer ()
+  (vow-tests--quietly
+    (let* ((buffer (get-buffer-create " vow-tests-killed"))
+           (vow (with-current-buffer buffer
+                  (vow-async (vow-await (vow-delay 0.01)) 'resumed))))
+      (kill-buffer buffer)
+      (car (cadr (vow-tests--outcome vow))))))
+
+(defun vow-tests--quit ()
+  (vow-tests--quietly
+    (let* ((next (vow-then (vow-resolved 1) (lambda (_) (signal 'quit nil))))
+           (async (vow-async (vow-await nil) (signal 'quit nil)))
+           (caught nil))
+      (while (and (or (eq (vow-state next) 'pending)
+                      (eq (vow-state async) 'pending))
+                  (< (length caught) 5))
+        (condition-case nil
+            (vow-wait (vow-delay 0.01))
+          (quit (push 'quit caught))))
+      (list (vow-state next) (vow-value next)
+            (vow-state async) (vow-value async)
+            (length caught)))))
+
+(defconst vow-tests--file-source
+  ";;; -*- lexical-binding: t; -*-
+(require 'vow)
+(defmacro vow-tests-file--await-twice (form)
+  `(+ (vow-await ,form) (vow-await ,form)))
+(vow-defun vow-tests-file--run (x)
+  (with-temp-buffer
+    (vow-tests-file--await-twice (vow-delay 0 x))))
+"
+  "Source of the file byte-compiled in the tests.")
+
+(defun vow-tests--compiled-file ()
+  (let* ((dir (make-temp-file "vow-tests" t))
+         (file (expand-file-name "vow-tests-file.el" dir))
+         (byte-compile-log-buffer " vow-tests-compile-log"))
+    (unwind-protect
+        (progn
+          (with-temp-file file (insert vow-tests--file-source))
+          (let ((compiled (byte-compile-file file)))
+            (load (byte-compile-dest-file file) nil t)
+            (list compiled
+                  (compiled-function-p (symbol-function 'vow-tests-file--run))
+                  (vow-wait (funcall 'vow-tests-file--run 21) 5))))
+      (delete-directory dir t))))
+
+(cort-deftest vow/environment
+  '((:equal (vow-tests--buffers)
+            '(" vow-tests-a" (caller " vow-tests-b") " vow-tests-a" "temp"
+              " vow-tests-b" (caller " vow-tests-b") " vow-tests-a"))
+    (:eq (vow-tests--killed-buffer) 'vow-buffer-killed)
+    (:equal (vow-tests--quit) '(rejected (quit) rejected (quit) 2))
+    (:equal (vow-tests--compiled-file) '(t t 42))))
 
 
 ;;; Edebug

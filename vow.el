@@ -45,14 +45,18 @@
 ;;           (b (vow-await (my-fetch "b"))))
 ;;       (concat a b)))
 ;;
-;; The async forms are built on generator.el.  `vow-await' must appear
-;; directly in the async body, not inside a nested lambda, and the
-;; macro expansion signals an error otherwise.  A dynamic binding made
+;; The async forms are built on generator.el.  `vow-await' cannot
+;; appear inside a nested lambda or a cleanup form of `unwind-protect',
+;; and the macro expansion signals an error for them.  The current
+;; buffer, `save-current-buffer', `with-current-buffer' and
+;; `save-excursion' are kept across `vow-await'.  A dynamic binding made
 ;; around `vow-await' is in effect only while the async code runs, and
 ;; it is made again when the code resumes.
 ;;
 ;; The async forms support Edebug: instrument them with
 ;; `edebug-defun' and stepping continues after each `vow-await'.
+;; After a resume, `edebug-eval-expression' cannot read the local
+;; variables of the async body, because generator.el renames them.
 
 ;;; Code:
 
@@ -82,6 +86,7 @@ have run.  nil means to do nothing."
 (define-error 'vow-cycle "Vow resolved with itself" 'vow-error)
 (define-error 'vow-aggregate "All vows were rejected" 'vow-error)
 (define-error 'vow-timeout "Timed out waiting for a vow" 'vow-error)
+(define-error 'vow-buffer-killed "Buffer of async code was killed" 'vow-error)
 
 (cl-defstruct (vow (:constructor vow--make)
                    (:copier nil))
@@ -136,6 +141,19 @@ have run.  nil means to do nothing."
 
 
 ;;; Settlement
+
+(defmacro vow--rejecting (reject &rest body)
+  "Run BODY and call REJECT with the error object of a signal in it.
+An error is caught with `debug' so that `debug-on-error' still enters
+the debugger.  A quit is signaled again after calling REJECT, so that
+it still interrupts the command that runs BODY."
+  (declare (indent 1) (debug (form body)))
+  (let ((err (make-symbol "err")))
+    `(condition-case ,err
+         (progn ,@body)
+       ((debug error) (funcall ,reject ,err))
+       (quit (funcall ,reject ,err)
+             (signal (car ,err) (cdr ,err))))))
 
 (defun vow-warn-unhandled-rejection (vow)
   "Display a warning about VOW, which was rejected without a handler."
@@ -210,11 +228,11 @@ Only the first call of either of them has an effect."
   "Return a new vow and call EXECUTOR with its resolve and reject functions.
 EXECUTOR is called at once with two functions: the first resolves
 the vow with an optional value, and the second rejects it with an
-optional reason.  An error signaled in EXECUTOR rejects the vow."
+optional reason.  An error or a quit signaled in EXECUTOR rejects
+the vow, and the quit is signaled again."
   (pcase-let ((`(,vow ,resolve ,reject) (vow-with-resolvers)))
-    (condition-case err
-        (funcall executor resolve reject)
-      ((debug error) (funcall reject err)))
+    (vow--rejecting reject
+      (funcall executor resolve reject))
     vow))
 
 (defun vow-resolved (&optional value)
@@ -245,7 +263,7 @@ When VALUE is a vow, return it as is."
 When VOW is fulfilled, call ON-FULFILLED with its value, and when
 it is rejected, call ON-REJECTED with its reason.  The returned vow
 is resolved with the value of the handler, or rejected with the
-error the handler signals.  A missing handler passes the
+error or the quit the handler signals.  A missing handler passes the
 settlement of VOW through.  VOW may also be a non-vow value."
   (let ((next (vow--make)))
     (vow--subscribe
@@ -254,9 +272,8 @@ settlement of VOW through.  VOW may also be a non-vow value."
        (let ((handler (if (eq state 'fulfilled) on-fulfilled on-rejected)))
          (if (not handler)
              (vow--settle next state value)
-           (condition-case err
-               (vow--resolve next (funcall handler value))
-             ((debug error) (vow--settle next 'rejected err)))))))
+           (vow--rejecting (lambda (err) (vow--settle next 'rejected err))
+             (vow--resolve next (funcall handler value)))))))
     next))
 
 (defun vow-catch (vow on-rejected)
@@ -374,17 +391,29 @@ in tests; inside async code, use `vow-await'."
 (defun vow--spawn (iterator &optional enter)
   "Run ITERATOR, an iterator of async code, and return a vow for its result.
 ITERATOR yields the vows it awaits and receives a function that
-returns the awaited value or signals the rejection reason.  ENTER,
+returns the awaited value or signals the rejection reason.  Each step
+runs in the buffer that was current when the previous step stopped,
+and the current buffer of the caller is restored after it.  ENTER,
 when non-nil, is called with a function of no arguments to run each
 step; Edebug uses it to enter the instrumented code again."
-  (pcase-let ((`(,vow ,resolve ,reject) (vow-with-resolvers)))
-    (letrec ((step
+  (pcase-let ((`(,vow ,resolve ,reject) (vow-with-resolvers))
+              (buffer (current-buffer)))
+    (letrec ((run
+              (lambda (resume)
+                (save-current-buffer
+                  (if (buffer-live-p buffer)
+                      (set-buffer buffer)
+                    (let ((killed buffer))
+                      (setq resume
+                            (lambda () (signal 'vow-buffer-killed (list killed))))))
+                  (prog1 (iter-next iterator resume)
+                    (setq buffer (current-buffer))))))
+             (step
               (lambda (resume)
                 (condition-case err
-                    (let ((awaited
-                           (if enter
-                               (funcall enter (lambda () (iter-next iterator resume)))
-                             (iter-next iterator resume))))
+                    (let ((awaited (if enter
+                                       (funcall enter (lambda () (funcall run resume)))
+                                     (funcall run resume))))
                       (vow--subscribe
                        (vow-resolved awaited)
                        (lambda (state value)
@@ -392,48 +421,109 @@ step; Edebug uses it to enter the instrumented code again."
                                            (lambda () value)
                                          (lambda () (vow--signal value)))))))
                   (iter-end-of-sequence (funcall resolve (cdr err)))
-                  ((debug error) (funcall reject err))))))
+                  ((debug error) (funcall reject err))
+                  (quit (funcall reject err)
+                        (signal (car err) (cdr err)))))))
       (funcall step nil))
     vow))
 
-(defun vow--yield-in-lambda-p (form &optional in-lambda)
-  "Return non-nil if FORM calls `iter-yield' inside a nested lambda.
-FORM is fully macroexpanded.  IN-LAMBDA is non-nil inside a lambda."
+(defun vow--yield-p (form)
+  "Return non-nil if the macroexpanded FORM calls `iter-yield'."
   (pcase form
     (`(quote . ,_) nil)
-    (`(function (lambda . ,body))
-     (vow--yield-in-lambda-p body t))
+    (`(iter-yield . ,_) t)
     ((pred consp)
-     (or (and in-lambda (eq (car form) 'iter-yield))
-         (let ((found nil))
-           (while (and (consp form) (not found))
-             (setq found (vow--yield-in-lambda-p (car form) in-lambda))
-             (setq form (cdr form)))
-           found)))))
+     (let ((found nil))
+       (while (and (consp form) (not found))
+         (setq found (vow--yield-p (car form)))
+         (setq form (cdr form)))
+       found))))
+
+(defun vow--rewrite (form)
+  "Return the macroexpanded FORM rewritten for generator.el.
+`save-current-buffer' and `save-excursion' around `vow-await' become
+`unwind-protect' forms that restore the buffer and point, because
+generator.el cannot yield inside them.  Signal an error when
+`vow-await' is inside a nested lambda or a cleanup form of
+`unwind-protect'."
+  (pcase form
+    (`(quote . ,_) form)
+    (`(function (lambda . ,body))
+     (when (vow--yield-p body)
+       (error "`vow-await' cannot be used inside a nested lambda"))
+     form)
+    (`(unwind-protect ,bodyform . ,unwindforms)
+     (when (vow--yield-p unwindforms)
+       (error "`vow-await' cannot be used in a cleanup form of `unwind-protect'"))
+     `(unwind-protect ,(vow--rewrite bodyform) ,@unwindforms))
+    ((and `(save-current-buffer . ,body) (guard (vow--yield-p body)))
+     (let ((buffer (make-symbol "buffer")))
+       `(let ((,buffer (current-buffer)))
+          (unwind-protect
+              (progn ,@(mapcar #'vow--rewrite body))
+            (when (buffer-live-p ,buffer)
+              (set-buffer ,buffer))))))
+    ((and `(save-excursion . ,body) (guard (vow--yield-p body)))
+     (let ((marker (make-symbol "marker")))
+       `(let ((,marker (point-marker)))
+          (unwind-protect
+              (progn ,@(mapcar #'vow--rewrite body))
+            (when (buffer-live-p (marker-buffer ,marker))
+              (set-buffer (marker-buffer ,marker))
+              (goto-char ,marker))
+            (set-marker ,marker nil)))))
+    ((pred consp)
+     (let ((result nil))
+       (while (consp form)
+         (push (vow--rewrite (car form)) result)
+         (setq form (cdr form)))
+       (nconc (nreverse result) form)))
+    (_ form)))
+
+(defvar edebug-execution-mode)
+(defvar edebug-next-execution-mode)
+(declare-function edebug-enter "edebug" (func args body))
+
+(defun vow--edebug-enter (name args)
+  "Return a function that runs a step of async code NAME under Edebug.
+ARGS is a function that returns the arguments to show.  The
+returned function takes a function of no arguments that runs the
+step, and enters Edebug again with the execution mode that the
+previous step ended in, so that `g' and `c' go on after
+`vow-await'."
+  (let ((mode nil))
+    (lambda (thunk)
+      (when mode
+        (setq edebug-next-execution-mode mode))
+      (unwind-protect
+          (edebug-enter name (funcall args) thunk)
+        (setq mode edebug-execution-mode)))))
 
 (defun vow--expand (body)
   "Return a form that runs BODY as async code and returns a vow.
 When Edebug has instrumented BODY, run each step through
-`edebug-enter' so that stepping continues after `vow-await'.
-Signal an error when `vow-await' is used inside a nested lambda."
+`edebug-enter' so that stepping continues after `vow-await'."
   (let ((enter nil))
     (pcase body
       (`((edebug-enter ',name ,args #'(lambda () . ,forms)))
        (when (eq (car forms) :closure-dont-trim-context)
          (setq forms (cdr forms)))
        (setq body forms)
-       (setq enter `(lambda (thunk) (edebug-enter ',name ,args thunk)))))
-    (when (vow--yield-in-lambda-p
-           (macroexpand-all (macroexp-progn body) macroexpand-all-environment))
-      (error "`vow-await' cannot be used inside a nested lambda"))
-    `(vow--spawn (funcall (iter-lambda () ,@body)) ,@(and enter (list enter)))))
+       (setq enter `(vow--edebug-enter ',name (lambda () ,args)))))
+    `(vow--spawn
+      (funcall (iter-lambda ()
+                 ,(vow--rewrite
+                   (macroexpand-all (macroexp-progn body)
+                                    macroexpand-all-environment))))
+      ,@(and enter (list enter)))))
 
 (defmacro vow-await (form)
   "Wait for the vow FORM returns and return its value.
 When the vow is rejected, signal its reason.  FORM may also return
 a non-vow value, which is returned after the current job.  Use this
-only directly inside `vow-defun', `vow-lambda' or `vow-async', not
-inside a nested lambda."
+inside `vow-defun', `vow-lambda' or `vow-async', but not inside a
+nested lambda or a cleanup form of `unwind-protect'.  The current
+buffer is kept across the wait."
   (declare (debug (form)))
   `(funcall (iter-yield ,form)))
 
