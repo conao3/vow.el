@@ -1,10 +1,14 @@
-#+title: vow.el
 #+author: conao3
 
-[[https://elispore.conao3.com/?q=repo:conao3/vow.el][https://img.shields.io/badge/elispore-vow.el-c96442.svg?style=flat-square]]
-[[https://github.com/conao3/vow.el/blob/master/LICENSE][https://img.shields.io/github/license/conao3/vow.el.svg?style=flat-square]]
-[[https://github.com/conao3/vow.el/releases][https://img.shields.io/github/tag/conao3/vow.el.svg?style=flat-square]]
-[[https://github.com/conao3/vow.el/actions/workflows/ci.yml][https://github.com/conao3/vow.el/actions/workflows/ci.yml/badge.svg]]
+#+html: <p align="center"><img src="docs/assets/banner.png" alt="vow.el: Promises/A+ and async/await for Emacs Lisp" width="880"></p>
+
+#+html: <p align="center"><strong>Promises/A+ and async/await for Emacs Lisp</strong></p>
+
+#+html: <p align="center"><a href="https://github.com/conao3/vow.el/releases/latest"><img src="https://img.shields.io/github/v/release/conao3/vow.el" alt="Latest release"></a> <a href="https://github.com/conao3/vow.el/actions/workflows/ci.yml"><img src="https://github.com/conao3/vow.el/actions/workflows/ci.yml/badge.svg?branch=master" alt="CI"></a> <a href="LICENSE"><img src="https://img.shields.io/github/license/conao3/vow.el" alt="License: GPL-3.0"></a> <a href="vow.el"><img src="https://img.shields.io/badge/Emacs-31.1%2B-7F5AB6" alt="Emacs 31.1+"></a> <a href="https://elispore.conao3.com/?q=repo:conao3/vow.el"><img src="https://img.shields.io/badge/elispore-vow.el-c96442" alt="Elispore"></a> <a href="https://github.com/conao3/vow.el/stargazers"><img src="https://img.shields.io/github/stars/conao3/vow.el?style=flat" alt="GitHub stars"></a></p>
+
+#+html: <p align="center"><a href="#install">Install</a> | <a href="#usage">Usage</a> | <a href="#async-and-await">Async and await</a> | <a href="#ecmascript-correspondence">ECMAScript correspondence</a> | <a href="#customize">Customize</a> | <a href="#contribution">Contribution</a> | <a href="#license">License</a></p>
+
+#+html: <h1>vow.el</h1>
 
 * Description
 vow writes asynchronous Emacs Lisp from top to bottom, without nested
