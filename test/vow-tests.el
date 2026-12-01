@@ -106,6 +106,13 @@
           (vow-tests--outcome (vow-catch (vow-then (vow-rejected 'r) #'identity)
                                          (lambda (reason) (list 'caught reason)))))))
 
+(defun vow-tests--nonfunction-handlers ()
+  (vow-tests--quietly
+    (mapcar (lambda (handler)
+              (list (vow-tests--outcome (vow-then (vow-resolved 42) handler))
+                    (vow-tests--outcome (vow-then (vow-rejected 'reason) nil handler))))
+            '(t 42))))
+
 (defun vow-tests--cycle ()
   (vow-tests--quietly
     (let (next)
@@ -129,6 +136,9 @@
     (:equal (vow-tests--handler-error) '(rejected (error "Boom")))
     (:equal (vow-tests--pass-through)
             '((fulfilled 1) (rejected r) (fulfilled (caught r))))
+    (:equal (vow-tests--nonfunction-handlers)
+            '(((fulfilled 42) (rejected reason))
+              ((fulfilled 42) (rejected reason))))
     (:equal (vow-tests--cycle) '(rejected (vow-cycle)))
     (:equal (vow-tests--executor-error)
             '(rejected (wrong-type-argument listp 1)))
@@ -222,12 +232,61 @@
     (vow-wait (vow-delay 0.01))
     reported))
 
+(defun vow-tests--wait-input (interruptible)
+  (let* ((steps nil)
+         (next (vow-then (vow-resolved nil)
+                         (lambda (_)
+                           (push 'started steps)
+                           (setq quit-flag throw-on-input)
+                           (push 'finished steps)
+                           'done)))
+         (result (condition-case nil
+                     (if interruptible
+                         (vow-wait-while-no-input next 1)
+                       (while-no-input (vow-wait next 1)))
+                   (vow-interrupted 'vow-interrupted))))
+    (list result (nreverse steps) (vow-state next) (vow-value next))))
+
+(defun vow-tests--wait-timer-latency ()
+  (let ((times (cl-loop repeat 11
+                        collect
+                        (let ((start (float-time))
+                              (vow (vow-resolved nil)))
+                          (dotimes (_ 4)
+                            (setq vow (vow-then vow (lambda (_) (vow-delay 0)))))
+                          (vow-wait vow 1)
+                          (- (float-time) start)))))
+    (< (nth 5 (sort times #'<)) 0.01)))
+
+(defun vow-tests--wait-while-no-input ()
+  (list (vow-wait-while-no-input (vow-resolved t))
+        (vow-wait-while-no-input (vow-resolved nil))
+        (condition-case err
+            (vow-wait-while-no-input (car (vow-with-resolvers)) 0.01)
+          (vow-timeout err))))
+
+(defun vow-tests--wait-input-quit ()
+  (vow-tests--quietly
+    (let ((next (vow-then (vow-resolved nil) (lambda (_) (signal 'quit nil))))
+          (inhibit-quit t)
+          (quit-flag nil))
+      (list (condition-case err
+                (vow-wait-while-no-input next 1)
+              (quit err))
+            (vow-state next) (vow-value next)))))
+
 (cort-deftest vow/wait
   '((:equal (vow-tests--wait-signals)
             '((arith-error) (vow-rejected plain) (vow-timeout 0.05)))
     (:equal (vow-tests--wait-process) "hello\n")
     (:equal (vow-tests--drain-limit) '(10 25))
-    (:equal (vow-tests--unhandled) '(lost))))
+    (:equal (vow-tests--unhandled) '(lost))
+    (:equal (vow-tests--wait-input nil) '(t (started finished) fulfilled done))
+    (:eq (vow-tests--wait-timer-latency) t)
+    (:equal (vow-tests--wait-while-no-input) '(t nil (vow-timeout 0.01)))
+    (:equal (vow-tests--wait-input t)
+            '(vow-interrupted (started finished) fulfilled done))
+    (:equal (vow-tests--wait-input-quit) '((quit) rejected (quit)))))
 
 
 ;;; Async and await
@@ -384,6 +443,30 @@
       (kill-buffer buffer)
       (car (cadr (vow-tests--outcome vow))))))
 
+(defun vow-tests--recover-killed-buffer (switch)
+  (let ((origin (generate-new-buffer " vow-tests-origin"))
+        (recovery (generate-new-buffer " vow-tests-recovery")))
+    (unwind-protect
+        (with-temp-buffer
+          (insert "unrelated")
+          (let* (temporary
+                 (vow (with-current-buffer origin
+                        (vow-async
+                          (condition-case nil
+                              (vow-await nil)
+                            (vow-buffer-killed
+                             (setq temporary (current-buffer))
+                             (insert "handled")))
+                          (when switch (set-buffer recovery))
+                          (condition-case nil
+                              (progn (vow-await nil) (eq (current-buffer) recovery))
+                            (vow-buffer-killed 'still-killed))))))
+            (kill-buffer origin)
+            (let ((result (vow-wait vow 1)))
+              (list result (buffer-string) (buffer-live-p temporary)))))
+      (kill-buffer origin)
+      (kill-buffer recovery))))
+
 (defun vow-tests--quit ()
   (vow-tests--quietly
     (let* ((next (vow-then (vow-resolved 1) (lambda (_) (signal 'quit nil))))
@@ -430,7 +513,9 @@
               " vow-tests-b" (caller " vow-tests-b") " vow-tests-a"))
     (:eq (vow-tests--killed-buffer) 'vow-buffer-killed)
     (:equal (vow-tests--quit) '(rejected (quit) rejected (quit) 2))
-    (:equal (vow-tests--compiled-file) '(t t 42))))
+    (:equal (vow-tests--compiled-file) '(t t 42))
+    (:equal (vow-tests--recover-killed-buffer nil) '(still-killed "unrelated" nil))
+    (:equal (vow-tests--recover-killed-buffer t) '(t "unrelated" nil))))
 
 
 ;;; Recent ECMAScript additions
@@ -547,6 +632,43 @@
                 (vow-stack-defer failing (lambda () (vow-rejected '(error "Second"))))
                 (vow-tests--outcome (vow-stack-dispose failing))))))))
 
+(defun vow-tests--stack-nil-rejection ()
+  (let ((stack (vow-stack-new)))
+    (vow-stack-defer stack (lambda () (vow-rejected nil)))
+    (vow-tests--outcome (vow-stack-dispose stack))))
+
+(defun vow-tests--using-nil-rejection ()
+  (let ((reject (lambda (_) (vow-rejected nil))))
+    (list (vow-tests--outcome
+           (vow-async (vow-using ((_resource t reject)) 'body)))
+          (vow-tests--outcome
+           (vow-async (vow-using () (vow-await (vow-rejected nil)))))
+          (vow-tests--outcome
+           (vow-async
+             (vow-using ((_resource t (lambda (_) (error "Dispose"))))
+               (vow-await (vow-rejected nil)))))
+          (vow-tests--outcome
+           (vow-async
+             (vow-using ((_resource t reject))
+               (error "Body")))))))
+
+(defun vow-tests--using-throw ()
+  (pcase-let ((`(,disposed ,finish ,_) (vow-with-resolvers))
+              (log nil))
+    (let ((result (vow-wait
+                   (vow-async
+                     (catch 'done
+                       (vow-using ((a 'a (lambda (value) (push value log) (funcall finish)))
+                                   (_b 'b (lambda (value)
+                                            (vow-then (vow-delay 0)
+                                                      (lambda (_) (push value log))))))
+                         (vow-await nil)
+                         (throw 'done a))))
+                   1)))
+      (vow-wait disposed 1)
+      (vow-wait (vow-delay 0) 1)
+      (list result (nreverse log)))))
+
 (cort-deftest vow/recent
   '((:equal (vow-tests--try)
             '((fulfilled 3) (fulfilled adopted) (rejected (error "Boom"))
@@ -569,7 +691,13 @@
     (:eq (vow-tests--using-buffer) nil)
     (:equal (vow-tests--stack)
             '((fulfilled nil) (deferred adopted used) t vow-disposed (fulfilled nil)
-              (rejected (vow-suppressed (error "First") (error "Second")))))))
+              (rejected (vow-suppressed (error "First") (error "Second")))))
+    (:equal (vow-tests--stack-nil-rejection) '(rejected nil))
+    (:equal (vow-tests--using-nil-rejection)
+            '((rejected nil) (rejected nil)
+              (rejected (vow-suppressed (error "Dispose") nil))
+              (rejected (vow-suppressed nil (error "Body")))))
+    (:equal (vow-tests--using-throw) '(a (b a)))))
 
 
 ;;; Processes

@@ -35,6 +35,10 @@
 ;;   (vow-then (vow-delay 1 "done")
 ;;             (lambda (value) (message "%s" value)))
 ;;
+;; `vow-wait' waits synchronously while timers and processes run.
+;; `vow-wait-while-no-input' also stops on input and signals
+;; `vow-interrupted'.
+;;
 ;; `vow-defun', `vow-lambda' and `vow-async' define code that returns a
 ;; vow, and `vow-await' inside them waits for a vow without blocking
 ;; Emacs.  A rejected vow signals its reason at `vow-await', so
@@ -95,6 +99,7 @@ have run.  nil means to do nothing."
 (define-error 'vow-cycle "Vow resolved with itself" 'vow-error)
 (define-error 'vow-aggregate "All vows were rejected" 'vow-error)
 (define-error 'vow-timeout "Timed out waiting for a vow" 'vow-error)
+(define-error 'vow-interrupted "Interrupted by input" 'vow-error)
 (define-error 'vow-buffer-killed "Buffer of async code was killed" 'vow-error)
 (define-error 'vow-suppressed "An error was suppressed during disposal" 'vow-error)
 (define-error 'vow-disposed "Disposable stack is already disposed" 'vow-error)
@@ -290,19 +295,20 @@ signals an error, the returned vow is rejected with it.  This is
 (defun vow-then (vow &optional on-fulfilled on-rejected)
   "Return a vow for the result of a handler of VOW.
 When VOW is fulfilled, call ON-FULFILLED with its value, and when
-it is rejected, call ON-REJECTED with its reason.  The returned vow
-is resolved with the value of the handler, or rejected with the
-error or the quit the handler signals.  A missing handler passes the
-settlement of VOW through.  VOW may also be a non-vow value."
+it is rejected, call ON-REJECTED with its reason.  The settlement of
+VOW passes through if the corresponding handler is not a function.
+The returned vow is resolved with the value of the handler, or rejected
+with the error or the quit the handler signals.  VOW may also be a
+non-vow value."
   (let ((next (vow--make)))
     (vow--subscribe
      (vow-resolved vow)
      (lambda (state value)
        (let ((handler (if (eq state 'fulfilled) on-fulfilled on-rejected)))
-         (if (not handler)
-             (vow--settle next state value)
-           (vow--rejecting (lambda (err) (vow--settle next 'rejected err))
-                           (vow--resolve next (funcall handler value)))))))
+         (if (functionp handler)
+             (vow--rejecting (lambda (err) (vow--settle next 'rejected err))
+                             (vow--resolve next (funcall handler value)))
+           (vow--settle next state value)))))
     next))
 
 (defun vow-catch (vow on-rejected)
@@ -508,14 +514,28 @@ in tests; inside async code, use `vow-await'."
         (deadline (and timeout (+ (float-time) timeout))))
     (setf (vow--handled vow) t)
     (while (eq (vow-state vow) 'pending)
-      (when (and deadline (< deadline (float-time)))
-        (signal 'vow-timeout (list timeout)))
-      (if vow--jobs-head
-          (vow--drain)
-        (accept-process-output nil 0.01)))
+      (let ((remaining (and deadline (- deadline (float-time)))))
+        (when (and remaining (<= remaining 0))
+          (signal 'vow-timeout (list timeout)))
+        (if vow--jobs-head
+            (let ((inhibit-quit t))
+              (vow--drain))
+          (accept-process-output nil (if remaining (min 0.001 remaining) 0.001)))))
     (if (eq (vow-state vow) 'fulfilled)
         (vow-value vow)
       (vow--signal (vow-value vow)))))
+
+(defun vow-wait-while-no-input (vow &optional timeout)
+  "Wait for VOW to settle while there is no input and return its value.
+TIMEOUT and rejection handling are as in `vow-wait'.  Signal
+`vow-interrupted' when input arrives, or `quit' on \\[keyboard-quit]."
+  (let ((result (while-no-input (cons 'vow-ok (vow-wait vow timeout)))))
+    (cond
+     ((eq result t) (signal 'vow-interrupted nil))
+     ((null result)
+      (setq quit-flag nil)
+      (signal 'quit nil))
+     (t (cdr result)))))
 
 
 ;;; Async and await
@@ -524,22 +544,26 @@ in tests; inside async code, use `vow-await'."
   "Run ITERATOR, an iterator of async code, and return a vow for its result.
 ITERATOR yields the vows it awaits and receives a function that
 returns the awaited value or signals the rejection reason.  Each step
-runs in the buffer that was current when the previous step stopped,
-and the current buffer of the caller is restored after it.  ENTER,
-when non-nil, is called with a function of no arguments to run each
-step; Edebug uses it to enter the instrumented code again."
+runs in the buffer that was current when the previous step stopped.
+If that buffer was killed, run in a temporary buffer and signal
+`vow-buffer-killed' at the await.  Restore the caller's current buffer
+after each step.  When ENTER is non-nil, call it with a function of no
+arguments to run each step.  Edebug uses it to reenter instrumented code."
   (pcase-let ((`(,vow ,resolve ,reject) (vow-with-resolvers))
               (buffer (current-buffer)))
     (letrec ((run
               (lambda (resume)
-                (save-current-buffer
-                  (if (buffer-live-p buffer)
-                      (set-buffer buffer)
-                    (let ((killed buffer))
-                      (setq resume
-                            (lambda () (signal 'vow-buffer-killed (list killed))))))
-                  (prog1 (iter-next iterator resume)
-                    (setq buffer (current-buffer))))))
+                (if (buffer-live-p buffer)
+                    (with-current-buffer buffer
+                      (prog1 (iter-next iterator resume)
+                        (setq buffer (current-buffer))))
+                  (with-temp-buffer
+                    (let ((temporary-buffer (current-buffer))
+                          (killed buffer))
+                      (prog1 (iter-next iterator
+                                        (lambda () (signal 'vow-buffer-killed (list killed))))
+                        (unless (eq temporary-buffer (current-buffer))
+                          (setq buffer (current-buffer)))))))))
              (step
               (lambda (resume)
                 (condition-case err
@@ -793,23 +817,25 @@ Return VALUE."
           (vow-stack-disposed stack) t)
     new))
 
-(defun vow--stack-close (stack error)
+(defun vow--stack-close (stack failure)
   "Dispose the resources of STACK, newest first, awaiting each one.
-ERROR is the error object that ended the use of the resources, or
-nil.  Return a vow fulfilled with the final error object or nil.  An
-error in a disposal replaces the previous error, which is kept in
-the error object (vow-suppressed NEW-ERROR PREVIOUS-ERROR)."
+FAILURE and the fulfilled value of the returned vow are each a list
+of one rejection reason on failure, or nil on success.  A disposal
+failure replaces the previous reason, keeping it in the error object
+\(vow-suppressed NEW-ERROR PREVIOUS-ERROR)."
   (let ((disposers (vow-stack--disposers stack)))
     (setf (vow-stack--disposers stack) nil
           (vow-stack-disposed stack) t)
-    (named-let next ((disposers disposers) (error error))
+    (named-let next ((disposers disposers) (failure failure))
       (if (null disposers)
-          (vow-resolved error)
+          (vow-resolved failure)
         (vow-then (vow-try (car disposers))
-                  (lambda (_) (next (cdr disposers) error))
+                  (lambda (_) (next (cdr disposers) failure))
                   (lambda (reason)
                     (next (cdr disposers)
-                          (if error (list 'vow-suppressed reason error) reason))))))))
+                          (list (if failure
+                                    (list 'vow-suppressed reason (car failure))
+                                  reason)))))))))
 
 (defun vow-stack-dispose (stack)
   "Dispose the resources of STACK, newest first, and return a vow.
@@ -819,24 +845,25 @@ stack does nothing."
   (if (vow-stack-disposed stack)
       (vow-resolved nil)
     (vow-then (vow--stack-close stack nil)
-              (lambda (error) (and error (vow-rejected error))))))
+              (lambda (failure) (when failure (vow-rejected (car failure)))))))
 
 (cl-defmethod vow-dispose ((stack vow-stack))
   "Dispose the resources of STACK."
   (vow-stack-dispose stack))
 
-(defun vow--using-finish (value error)
-  "Return VALUE, or signal ERROR when it is non-nil."
-  (if error
-      (vow--signal error)
+(defun vow--using-finish (value failure)
+  "Return VALUE, or signal the rejection reason boxed in FAILURE."
+  (if failure
+      (vow--signal (car failure))
     value))
 
 (defmacro vow-using (bindings &rest body)
   "Bind resources by BINDINGS, run BODY, and dispose the resources.
 Each binding is (VAR INIT) or (VAR INIT DISPOSER).  The resources
-are bound in order like `let*', and when BODY ends, normally or by
-an error, they are disposed in reverse order, awaiting each
-disposal.  A resource is disposed by `vow-dispose', or by calling
+are bound in order like `let*' and disposed in reverse order.
+Await each disposal when BODY returns or signals an error or quit.
+A nonlocal throw starts disposal and continues immediately.
+A resource is disposed by `vow-dispose', or by calling
 DISPOSER with it; a nil resource is skipped.  An error in a disposal
 replaces the error of BODY, which is kept in `vow-suppressed'.  Use
 this inside async code; it is `await using' of ECMAScript 2027."
@@ -844,23 +871,29 @@ this inside async code; it is `await using' of ECMAScript 2027."
            (debug ((&rest (symbolp form &optional form)) body)))
   (let ((stack (make-symbol "stack"))
         (value (make-symbol "value"))
-        (error (make-symbol "error"))
+        (failure (make-symbol "failure"))
+        (normal-or-caught (make-symbol "normal-or-caught"))
         (err (make-symbol "err")))
     `(let ((,stack (vow-stack-new))
            (,value nil)
-           (,error nil))
-       (condition-case ,err
-           (setq ,value
-                 (let* ,(mapcar
-                         (pcase-lambda (`(,var ,init . ,disposer))
-                           `(,var ,(if disposer
-                                       `(vow-stack-adopt ,stack ,init ,(car disposer))
-                                     `(vow-stack-use ,stack ,init))))
-                         bindings)
-                   ,@body))
-         ((debug error) (setq ,error ,err))
-         (quit (setq ,error ,err)))
-       (vow--using-finish ,value (vow-await (vow--stack-close ,stack ,error))))))
+           (,failure nil)
+           (,normal-or-caught nil))
+       (unwind-protect
+           (progn
+             (condition-case ,err
+                 (setq ,value
+                       (let* ,(mapcar
+                               (pcase-lambda (`(,var ,init . ,disposer))
+                                 `(,var ,(if disposer
+                                             `(vow-stack-adopt ,stack ,init ,(car disposer))
+                                           `(vow-stack-use ,stack ,init))))
+                               bindings)
+                         ,@body))
+               ((debug error) (setq ,failure (list (vow--reason ,err))))
+               (quit (setq ,failure (list ,err))))
+             (setq ,normal-or-caught t))
+         (unless ,normal-or-caught (vow-stack-dispose ,stack)))
+       (vow--using-finish ,value (vow-await (vow--stack-close ,stack ,failure))))))
 
 (provide 'vow)
 

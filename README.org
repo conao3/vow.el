@@ -56,7 +56,8 @@ from a job queue drained by a timer.
 A rejection reason is usually an error object =(ERROR-SYMBOL . DATA)=.
 An error signaled in an executor or a handler rejects the vow with that
 error object.  A handler that returns a vow makes the next vow wait for
-it.
+it.  If the corresponding handler is missing or is not a function,
+=vow-then= passes through the original value or rejection reason.
 
 | Function                                            | Returns                                                                           |
 |-----------------------------------------------------+-----------------------------------------------------------------------------------|
@@ -79,6 +80,12 @@ it.
 | =(vow-process PROGRAM &rest ARGS)=                  | a vow for the standard output of PROGRAM run with ARGS                            |
 | =(vow-async-start FUNCTION &optional ON-MESSAGE)=   | a vow for the value of FUNCTION called in a child Emacs                           |
 | =(vow-wait VOW &optional TIMEOUT)=                  | the value of VOW, waiting while timers and processes run                          |
+| =(vow-wait-while-no-input VOW &optional TIMEOUT)=    | the value of VOW, waiting while there is no input                                 |
+
+=vow-wait-while-no-input= signals =vow-interrupted= when input is pending
+or arrives during the wait, and signals =quit= on C-g.  Both wait
+functions signal =vow-timeout= if TIMEOUT seconds elapse before the
+vow settles.
 
 ** Async and await
 =vow-defun=, =vow-lambda= and =vow-async= define code that returns a vow.
@@ -109,7 +116,15 @@ buffer that was current when it started waiting, and the caller's
 current buffer does not change.  =with-current-buffer=,
 =with-temp-buffer=, =save-current-buffer= and =save-excursion= work
 around =vow-await=.  When the buffer is killed while the code waits,
-=vow-await= signals =vow-buffer-killed=.
+=vow-await= signals =vow-buffer-killed= in a temporary buffer.  A
+handler can switch to a live buffer to continue there on the next await.
+
+Enclosing =vow-await= in =save-restriction= signals an error at macro
+expansion.  Apply narrowing in synchronous sections before or after the
+await.  =save-match-data= can enclose =vow-await=.  While it waits, other
+code can see or replace its match data.  When the block exits, it
+restores the match data saved on entry.  Keep matching and reading its
+results together in a synchronous =save-match-data= block.
 
 A dynamic binding made around =vow-await= is in effect only while the
 async code runs, and it is made again when the code resumes.
@@ -155,9 +170,10 @@ called with each message the child sends with =async-send=, and the
 vow waits for the value after them.
 
 ** Resources
-=vow-using= is =await using=: it binds resources, runs its body, and
-disposes the resources in reverse order when the body ends, normally or
-by an error, awaiting each disposal.  Use it inside async code.
+=vow-using= implements =await using=.  It binds resources, runs its body,
+and disposes resources in reverse order.  It awaits each disposal when
+the body returns or signals an error or quit.  A nonlocal throw starts
+disposal and continues immediately.  Use it inside async code.
 
 #+begin_src emacs-lisp
   (vow-defun my-download (url)
@@ -171,9 +187,9 @@ A resource is disposed by the generic function =vow-dispose=, or by the
 disposer given in its binding.  =vow-dispose= kills a buffer, deletes a
 process or an overlay, cancels a timer, and makes a marker point
 nowhere; define a method for your own types.  A nil resource is
-skipped.  When a disposal signals an error, it replaces the error of
-the body, and the error object =(vow-suppressed NEW-ERROR
-PREVIOUS-ERROR)= keeps both.
+skipped.  When a disposal fails, its rejection reason replaces any
+previous reason.  The error object =(vow-suppressed NEW-ERROR
+PREVIOUS-ERROR)= keeps both reasons, including =nil=.
 
 A =vow-stack= is =AsyncDisposableStack=, for resources that are not
 known in advance.
@@ -227,7 +243,8 @@ that Edebug shows while stepping.
 | =vow-rejected=       | a vow rejected with a non-error reason is awaited or waited     |
 | =vow-cycle=          | a vow is resolved with itself (the rejection reason)            |
 | =vow-aggregate=      | all vows given to =vow-any= are rejected (the rejection reason) |
-| =vow-timeout=        | =vow-wait= times out                                            |
+| =vow-timeout=        | either wait function times out                                 |
+| =vow-interrupted=    | input interrupts =vow-wait-while-no-input=                      |
 | =vow-buffer-killed=  | the buffer of async code was killed while it waited             |
 | =vow-suppressed=     | a disposal failed after another error (the error object)        |
 | =vow-disposed=       | a disposed =vow-stack= is used                                  |
@@ -277,3 +294,5 @@ Release.
   of it.
 - [[https://github.com/chuntaro/emacs-async-await][emacs-async-await]] by chuntaro: async/await for Emacs, built on
   emacs-promise and [[https://github.com/doublep/iter2][iter2]].
+- [[https://elpa.gnu.org/packages/futur.html][futur]] by Stefan Monnier: a GNU ELPA library for asynchronous
+  computations composed with futures.
