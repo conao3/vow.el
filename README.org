@@ -65,7 +65,7 @@ it.  If the corresponding handler is missing or is not a function,
 | =(vow-with-resolvers)=                              | a list =(VOW RESOLVE REJECT)=                                                     |
 | =(vow-resolved &optional VALUE)=                    | a fulfilled vow, or VALUE itself when it is a vow                                 |
 | =(vow-rejected &optional REASON)=                   | a rejected vow                                                                    |
-| =(vow-delay SECONDS &optional VALUE)=               | a vow fulfilled with VALUE after SECONDS                                          |
+| =(vow-delay SECONDS &optional VALUE TOKEN)=         | a vow fulfilled with VALUE after SECONDS or rejected if TOKEN is cancelled        |
 | =(vow-try FUNCTION &rest ARGS)=                     | a vow for the value of FUNCTION called at once                                    |
 | =(vow-then VOW &optional ON-FULFILLED ON-REJECTED)= | a vow for the result of the handler                                               |
 | =(vow-catch VOW ON-REJECTED)=                       | =(vow-then VOW nil ON-REJECTED)=                                                  |
@@ -78,6 +78,7 @@ it.  If the corresponding handler is missing or is not a function,
 | =(vow-all-settled-keyed ALIST)=                     | a vow for ALIST with the outcomes of its values                                   |
 | =(vow-from-async ITEMS &optional FUNCTION)=         | a vow for the list of ITEMS awaited one by one                                    |
 | =(vow-process PROGRAM &rest ARGS)=                  | a vow for the standard output of PROGRAM run with ARGS                            |
+| =(vow-process-run COMMAND &key ...)=                | a vow for the output of COMMAND, with options for stdin, coding, and cancellation |
 | =(vow-async-start FUNCTION &optional ON-MESSAGE)=   | a vow for the value of FUNCTION called in a child Emacs                           |
 | =(vow-wait VOW &optional TIMEOUT)=                  | the value of VOW, waiting while timers and processes run                          |
 | =(vow-wait-while-no-input VOW &optional TIMEOUT)=    | the value of VOW, waiting while there is no input                                 |
@@ -129,6 +130,34 @@ results together in a synchronous =save-match-data= block.
 A dynamic binding made around =vow-await= is in effect only while the
 async code runs, and it is made again when the code resumes.
 
+** Cancellation
+A token can cancel any number of delays, processes, or operations that
+register a callback.  Cancelling it again leaves the first reason in
+place.  The default reason is =(vow-cancelled)=.
+
+| Function                                      | Returns or does                                                    |
+|-----------------------------------------------+--------------------------------------------------------------------|
+| =(vow-token-create)=                          | return a new uncancelled token                                     |
+| =(vow-token-p OBJECT)=                        | return non-nil if OBJECT is a token                                |
+| =(vow-token-cancelled TOKEN)=                  | return non-nil if TOKEN was cancelled                              |
+| =(vow-token-reason TOKEN)=                     | return the cancellation reason, or nil before cancellation        |
+| =(vow-token-cancel TOKEN &optional REASON)=    | record REASON and call the registered callbacks                    |
+| =(vow-token-add TOKEN FUNCTION)=               | register FUNCTION and return it, calling it immediately if cancelled |
+| =(vow-token-remove TOKEN FUNCTION)=            | remove FUNCTION from the registered callbacks                      |
+
+Callbacks run synchronously with no arguments, newest first.  If a
+callback signals an error or quit, cancellation calls the remaining
+callbacks before signaling the first condition.  The cancel, add, and
+remove functions accept nil in place of a token.  A token can also be
+registered with =vow-using= or =vow-stack-use= to cancel it on disposal.
+
+#+begin_src emacs-lisp
+  (let* ((token (vow-token-create))
+         (delay (vow-delay 30 "done" token)))
+    (vow-catch delay (lambda (reason) (message "%S" reason)))
+    (vow-token-cancel token))
+#+end_src
+
 ** Processes
 =vow-process= runs a program asynchronously and returns a vow for its
 standard output.
@@ -138,10 +167,25 @@ standard output.
     (string-trim (vow-await (vow-process "git" "branch" "--show-current"))))
 #+end_src
 
-The vow is fulfilled when the program exits with code 0.  Otherwise
-it is rejected with =(vow-process-failed COMMAND STATUS CODE STDERR)=,
-which keeps the standard error output.  The program runs in
-=default-directory=.
+=vow-process-run= takes a list of the program and its arguments.  Both
+functions run the program in =default-directory= and fulfill the vow
+when it exits with code 0.  A failed exit rejects the vow with
+=(vow-process-failed COMMAND STATUS CODE STDERR)=.
+
+| Keyword         | Effect                                                                  |
+|-----------------+-------------------------------------------------------------------------|
+| =:input=        | Send this string to standard input and then send EOF.                   |
+| =:eof=          | With nil, leave standard input open after sending input.                |
+| =:coding=       | Set the process coding as in =make-process=.  Multibyte input defaults to =utf-8-unix=. |
+| =:decode=       | Decode captured bytes using this coding system.  Use with =:coding 'no-conversion=. |
+| =:stderr=       | Defaults to t.  With nil, combine standard error and output in the returned string or the failure's STDERR field. |
+| =:file-handler= | Enable file name handlers, including TRAMP.                             |
+| =:make-process= | Start the process with this function, using =make-process= keywords.    |
+| =:token=        | Stop the process and reject with the token's reason when cancelled.  An already cancelled token prevents startup. |
+
+#+begin_src emacs-lisp
+  (vow-process-run '("cat") :input "Hello\n" :coding 'utf-8-unix)
+#+end_src
 
 ** Child Emacs
 =vow-async-start= calls a function in a child Emacs with =async-start=
@@ -185,7 +229,7 @@ disposal and continues immediately.  Use it inside async code.
 
 A resource is disposed by the generic function =vow-dispose=, or by the
 disposer given in its binding.  =vow-dispose= kills a buffer, deletes a
-process or an overlay, cancels a timer, and makes a marker point
+process or an overlay, cancels a timer or a token, and makes a marker point
 nowhere; define a method for your own types.  A nil resource is
 skipped.  When a disposal fails, its rejection reason replaces any
 previous reason.  The error object =(vow-suppressed NEW-ERROR
@@ -245,10 +289,11 @@ that Edebug shows while stepping.
 | =vow-aggregate=      | all vows given to =vow-any= are rejected (the rejection reason) |
 | =vow-timeout=        | either wait function times out                                 |
 | =vow-interrupted=    | input interrupts =vow-wait-while-no-input=                      |
+| =vow-cancelled=      | a token cancels an operation with its default reason           |
 | =vow-buffer-killed=  | the buffer of async code was killed while it waited             |
 | =vow-suppressed=     | a disposal failed after another error (the error object)        |
 | =vow-disposed=       | a disposed =vow-stack= is used                                  |
-| =vow-process-failed= | a program run by =vow-process= exits abnormally                 |
+| =vow-process-failed= | a program run by =vow-process= or =vow-process-run= exits abnormally |
 | =vow-child-failed=   | the child Emacs of =vow-async-start= exits abnormally           |
 
 All of them have =vow-error= as a parent.

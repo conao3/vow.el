@@ -700,6 +700,78 @@
     (:equal (vow-tests--using-throw) '(a (b a)))))
 
 
+;;; Cancellation
+
+(defun vow-tests--token ()
+  (let* ((token (vow-token-create))
+         (removed (lambda () (error "Removed callback ran")))
+         (reason '(vow-cancelled stopped))
+         (initial (list (vow-token-p token) (vow-token-cancelled token)
+                        (vow-token-reason token)))
+         calls)
+    (vow-token-add token (lambda () (push 'first calls)))
+    (vow-token-add token removed)
+    (vow-token-add token (lambda () (push (vow-token-reason token) calls)))
+    (vow-token-remove token removed)
+    (vow-token-cancel token reason)
+    (vow-token-cancel token 'ignored)
+    (vow-token-add token (lambda () (push 'late calls)))
+    (vow-token-cancel nil)
+    (vow-token-remove nil removed)
+    (list initial (vow-token-cancelled token) (vow-token-reason token)
+          (nreverse calls) (eq (vow-token-add nil removed) removed))))
+
+(defun vow-tests--token-callback-error ()
+  (let ((token (vow-token-create))
+        called)
+    (vow-token-add token (lambda () (setq called t)))
+    (vow-token-add token (lambda () (error "Callback failed")))
+    (list (condition-case err (vow-token-cancel token) (error err))
+          called (vow-token-reason token) (vow-token--callbacks token))))
+
+(defun vow-tests--token-using ()
+  (let ((token (vow-token-create)))
+    (list (vow-wait (vow-async
+                     (vow-using ((resource token))
+                       (vow-await (vow-delay 0))
+                       (vow-token-cancelled resource)))
+                    5)
+          (vow-token-cancelled token) (vow-token-reason token))))
+
+(defun vow-tests--delay-cancel ()
+  (let ((token (vow-token-create))
+        (run-at-time (symbol-function 'run-at-time))
+        scheduled)
+    (cl-letf (((symbol-function 'run-at-time)
+               (lambda (time repeat function &rest args)
+                 (let ((timer (apply run-at-time time repeat function args)))
+                   (when (equal time 30)
+                     (push timer scheduled))
+                   timer))))
+      (let ((delay (vow-delay 30 'late token)))
+        (vow-token-cancel token)
+        (list (vow-tests--outcome delay)
+              (and (car scheduled) (not (memq (car scheduled) timer-list)))
+              (vow-tests--outcome (vow-delay 30 'late token))
+              (length scheduled))))))
+
+(defun vow-tests--delay-complete ()
+  (let* ((token (vow-token-create))
+         (delay (vow-delay 0 'value token)))
+    (vow-wait delay 5)
+    (prog1 (list (vow-tests--outcome delay) (vow-token--callbacks token))
+      (vow-token-cancel token))))
+
+(cort-deftest vow/cancellation
+  '((:equal (vow-tests--token)
+            '((t nil nil) t (vow-cancelled stopped) ((vow-cancelled stopped) first late) t))
+    (:equal (vow-tests--token-callback-error)
+            '((error "Callback failed") t (vow-cancelled) nil))
+    (:equal (vow-tests--token-using) '(nil t (vow-cancelled)))
+    (:equal (vow-tests--delay-cancel) '((rejected (vow-cancelled)) t (rejected (vow-cancelled)) 1))
+    (:equal (vow-tests--delay-complete) '((fulfilled value) nil))))
+
+
 ;;; Processes
 
 (defun vow-tests--process-output ()
@@ -734,6 +806,121 @@
     (:equal (vow-tests--process-missing) '(file-missing t))
     (:equal (vow-wait (vow-tests--process-await) 10) "a\nb\n")
     (:equal (vow-tests--process-buffers) t)))
+
+(defun vow-tests--process-run-input ()
+  (let ((coding-system-for-write 'iso-latin-1-unix)
+        (coding-system-for-read 'utf-8-unix))
+    (list (vow-tests--outcome (vow-process-run '("cat") :input "雪\n"))
+          (vow-tests--outcome (vow-process-run '("cat") :input "")))))
+
+(defun vow-tests--process-run-no-eof ()
+  (cl-letf (((symbol-function 'process-send-eof)
+             (lambda (&rest _) (error "Unexpected EOF"))))
+    (vow-tests--outcome
+     (vow-process-run '("sh" "-c" "IFS= read -r line; IFS= read -r end; test -z \"$end\" && printf '%s' \"$line\"")
+                      :input "雪\n\n" :eof nil :stderr nil
+                      :coding 'no-conversion :decode 'utf-8-unix))))
+
+(defun vow-tests--process-run-early-exit ()
+  (vow-tests--outcome
+   (vow-process-run '("sh" "-c" "printf fail >&2; exit 7")
+                    :input (make-string 1000000 ?x))))
+
+(defun vow-tests--process-run-coding ()
+  (list (vow-tests--outcome
+         (vow-process-run '("cat") :input "café\n" :coding 'iso-latin-1-unix))
+        (vow-tests--outcome
+         (vow-process-run '("sh" "-c" "printf '\\351' >&2; exit 3")
+                          :coding 'no-conversion :decode 'iso-latin-1-unix))))
+
+(defun vow-tests--process-run-merged ()
+  (list (vow-tests--outcome
+         (vow-process-run '("sh" "-c" "printf out; printf err >&2") :stderr nil))
+        (vow-tests--outcome
+         (vow-process-run '("sh" "-c" "printf out; printf err >&2; exit 3") :stderr nil))))
+
+(defun vow-tests--process-run-custom ()
+  (let ((token (vow-token-create))
+        used-file-handler)
+    (list (vow-tests--outcome
+           (vow-process-run
+            '("sh" "-c" "printf out; printf err >&2; exit 3") :token token :file-handler t
+            :make-process (lambda (&rest args)
+                            (setq used-file-handler (plist-get args :file-handler))
+                            (let ((process (apply #'make-process args)))
+                              (while (accept-process-output process 0.1))
+                              process))))
+          used-file-handler (vow-token--callbacks token))))
+
+(defun vow-tests--process-run-cancel (&optional during-start)
+  (let ((token (vow-token-create))
+        process stdout errors stderr)
+    (unwind-protect
+        (let ((vow (vow-process-run
+                    '("sleep" "30") :token token
+                    :make-process (lambda (&rest args)
+                                    (setq stdout (plist-get args :buffer)
+                                          errors (plist-get args :stderr)
+                                          stderr (process-buffer errors)
+                                          process (apply #'make-process args))
+                                    (when during-start
+                                      (vow-token-cancel token 'stopped))
+                                    process))))
+          (vow-token-cancel token)
+          (list (vow-tests--outcome vow)
+                (and process (not (process-live-p process)))
+                (and errors (not (process-live-p errors)))
+                (buffer-live-p stdout) (buffer-live-p stderr)))
+      (when (process-live-p process)
+        (delete-process process)))))
+
+(defun vow-tests--process-run-pre-cancel ()
+  (let ((token (vow-token-create))
+        (before (buffer-list)))
+    (vow-token-cancel token '(vow-cancelled stopped))
+    (list (vow-tests--outcome
+           (vow-process-run '("sleep" "30") :token token
+                            :make-process (lambda (&rest _) (error "Unexpected startup"))))
+          (equal before (buffer-list)))))
+
+(defun vow-tests--process-run-startup-error ()
+  (let (process stderr stdout error-buffer)
+    (unwind-protect
+        (list (vow-tests--outcome
+               (vow-process-run '("sleep" "30")
+                                :make-process
+                                (lambda (&rest args)
+                                  (setq process (apply #'make-process args)
+                                        stdout (process-buffer process)
+                                        stderr (plist-get args :stderr)
+                                        error-buffer (process-buffer stderr))
+                                  (error "Startup failed"))))
+              (and process (not (process-live-p process)))
+              (and stderr (not (process-live-p stderr)))
+              (buffer-live-p stdout) (buffer-live-p error-buffer))
+      (when (process-live-p process)
+        (delete-process process)))))
+
+(cort-deftest vow/process-run
+  '((:equal (vow-tests--process-run-input) '((fulfilled "雪\n") (fulfilled "")))
+    (:equal (vow-tests--process-run-no-eof) '(fulfilled "雪"))
+    (:equal (vow-tests--process-run-early-exit)
+            '(rejected (vow-process-failed ("sh" "-c" "printf fail >&2; exit 7") exit 7 "fail")))
+    (:equal (vow-tests--process-run-coding)
+            '((fulfilled "café\n")
+              (rejected (vow-process-failed ("sh" "-c" "printf '\\351' >&2; exit 3") exit 3 "é"))))
+    (:equal (vow-tests--process-run-merged)
+            '((fulfilled "outerr")
+              (rejected (vow-process-failed ("sh" "-c" "printf out; printf err >&2; exit 3")
+                                            exit 3 "outerr"))))
+    (:equal (vow-tests--process-run-custom)
+            '((rejected (vow-process-failed ("sh" "-c" "printf out; printf err >&2; exit 3")
+                                            exit 3 "err")) t nil))
+    (:equal (vow-tests--process-run-cancel) '((rejected (vow-cancelled)) t t nil nil))
+    (:equal (vow-tests--process-run-cancel t) '((rejected stopped) t t nil nil))
+    (:equal (vow-tests--process-run-pre-cancel) '((rejected (vow-cancelled stopped)) t))
+    (:equal (vow-tests--process-run-startup-error)
+            '((rejected (error "Startup failed")) t t nil nil))))
 
 
 ;;; Child Emacs
