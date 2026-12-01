@@ -24,7 +24,7 @@
           emacs = pkgs.emacs31;
           pkg = emacs.pkgs.trivialBuild {
             pname = "vow";
-            version = "0.1.0";
+            version = "0.1.1";
             src = pkgs.lib.cleanSourceWith {
               src = ./.;
               filter = path: _: baseNameOf path != "test";
