@@ -30,6 +30,10 @@ vow depends only on Emacs itself, except =vow-async-start=, which
 uses the async package.  The async forms are built on the
 bundled =generator.el=, and they support Edebug.
 
+The name =vow= is a 3-letter synonym for /promise/, chosen to keep function
+prefixes (=vow-then=, =vow-await=) short in Emacs Lisp without colliding
+with existing =promise= packages.
+
 * Install
 vow requires Emacs 31.1 or later.
 
