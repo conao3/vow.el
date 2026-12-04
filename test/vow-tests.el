@@ -223,6 +223,49 @@
       (vow-wait (vow-delay 0.05))
       (list first count))))
 
+(defun vow-tests--drain-reschedules ()
+  (let ((vow-drain-limit 0))
+    (list (condition-case nil
+              (vow-wait (vow-then nil (lambda (_) 'ran)) 0.05)
+            (vow-timeout 'stalled))
+          (let ((nested (vow-then nil (lambda (_) (vow-then nil (lambda (_) 'nested))))))
+            (vow-wait nested 1))
+          (null vow--timer))))
+
+(defun vow-tests--drain-reentry ()
+  (let (log)
+    (vow-wait
+     (vow-then nil
+               (lambda (_)
+                 (prog1 (vow-then nil (lambda (_) (push 'nested log)))
+                   (sleep-for 0.01)
+                   (push 'outer log))))
+     1)
+    (nreverse log)))
+
+(defun vow-tests--unhandled-after-wait ()
+  (let* (reported
+         (vow-unhandled-rejection-function
+          (lambda (vow) (push (vow-value vow) reported))))
+    (pcase-let ((`(,timed-out ,_ ,reject-timeout) (vow-with-resolvers))
+                (`(,interrupted ,_ ,reject-interrupted) (vow-with-resolvers))
+                (`(,handled ,_ ,reject-handled) (vow-with-resolvers)))
+      (condition-case nil (vow-wait timed-out 0) (vow-timeout nil))
+      (cl-letf (((symbol-function 'accept-process-output)
+                 (lambda (&rest _) (signal 'quit nil))))
+        (condition-case nil (vow-wait interrupted 1) (quit nil)))
+      (funcall reject-timeout 'timeout)
+      (funcall reject-interrupted 'quit)
+      (vow--enqueue (lambda () (funcall reject-handled 'handled)))
+      (condition-case nil (vow-wait handled 1) (vow-rejected nil))
+      (vow--drain)
+      (nreverse reported))))
+
+(defun vow-tests--wait-handler-keyboard-quit ()
+  (let* ((next (vow-then nil (lambda (_) (setq quit-flag t) (accept-process-output nil 0.001) 'done)))
+         (result (condition-case err (vow-wait next 1) (quit err))))
+    (list result (vow-state next) (vow-value next))))
+
 (defun vow-tests--unhandled ()
   (let* ((reported nil)
          (vow-unhandled-rejection-function
@@ -280,6 +323,10 @@
             '((arith-error) (vow-rejected plain) (vow-timeout 0.05)))
     (:equal (vow-tests--wait-process) "hello\n")
     (:equal (vow-tests--drain-limit) '(10 25))
+    (:equal (vow-tests--drain-reschedules) '(ran nested t))
+    (:equal (vow-tests--drain-reentry) '(outer nested))
+    (:equal (vow-tests--unhandled-after-wait) '(timeout quit))
+    (:equal (vow-tests--wait-handler-keyboard-quit) '((quit) rejected (quit)))
     (:equal (vow-tests--unhandled) '(lost))
     (:equal (vow-tests--wait-input nil) '(t (started finished) fulfilled done))
     (:eq (vow-tests--wait-timer-latency) t)
@@ -472,6 +519,8 @@
     (let* ((next (vow-then (vow-resolved 1) (lambda (_) (signal 'quit nil))))
            (async (vow-async (vow-await nil) (signal 'quit nil)))
            (caught nil))
+      (vow-catch next #'ignore)
+      (vow-catch async #'ignore)
       (while (and (or (eq (vow-state next) 'pending)
                       (eq (vow-state async) 'pending))
                   (< (length caught) 5))
@@ -632,6 +681,20 @@
                 (vow-stack-defer failing (lambda () (vow-rejected '(error "Second"))))
                 (vow-tests--outcome (vow-stack-dispose failing))))))))
 
+(defun vow-tests--stack-quit ()
+  (let ((stack (vow-stack-new))
+        disposed)
+    (vow-stack-defer stack
+                     (lambda ()
+                       (vow-async
+                         (vow-await (vow-delay 0))
+                         (setq disposed t))))
+    (vow-stack-defer stack (lambda () (signal 'quit nil)))
+    (list (condition-case err
+              (vow-wait (vow-stack-dispose stack) 1)
+            (quit err))
+          disposed)))
+
 (defun vow-tests--stack-nil-rejection ()
   (let ((stack (vow-stack-new)))
     (vow-stack-defer stack (lambda () (vow-rejected nil)))
@@ -692,6 +755,7 @@
     (:equal (vow-tests--stack)
             '((fulfilled nil) (deferred adopted used) t vow-disposed (fulfilled nil)
               (rejected (vow-suppressed (error "First") (error "Second")))))
+    (:equal (vow-tests--stack-quit) '((quit) t))
     (:equal (vow-tests--stack-nil-rejection) '(rejected nil))
     (:equal (vow-tests--using-nil-rejection)
             '((rejected nil) (rejected nil)

@@ -88,8 +88,8 @@
 
 (defcustom vow-drain-limit 1000
   "Maximum number of jobs that one drain of the job queue runs.
-The remaining jobs run from the next timer, so that Emacs can
-redisplay and read input between drains."
+At least one job runs per drain.  The remaining jobs run from the
+next timer, so that Emacs can redisplay and read input between drains."
   :type 'natnum)
 
 (defcustom vow-unhandled-rejection-function #'vow-warn-unhandled-rejection
@@ -117,7 +117,8 @@ have run.  nil means to do nothing."
   (state 'pending :documentation "One of `pending', `fulfilled' or `rejected'.")
   (value nil :documentation "The fulfilled value or the rejection reason.")
   (-reactions nil :documentation "Jobs to queue on settlement, newest first.")
-  (-handled nil :documentation "Non-nil when a reaction was registered."))
+  (-handled nil :documentation "Non-nil when the rejection is handled.")
+  (-waiters 0 :documentation "Number of blocking waits for the pending vow."))
 
 
 ;;; Job queue
@@ -131,9 +132,12 @@ have run.  nil means to do nothing."
 (defvar vow--timer nil
   "Timer that drains the job queue, or nil.")
 
+(defvar vow--draining nil
+  "Non-nil while the job queue is being drained.")
+
 (defun vow--schedule ()
   "Start the timer that drains the job queue unless it is running."
-  (unless vow--timer
+  (unless (or vow--timer vow--draining)
     (setq vow--timer (run-at-time 0 nil #'vow--drain))))
 
 (defun vow--enqueue (job)
@@ -150,15 +154,18 @@ have run.  nil means to do nothing."
   (when vow--timer
     (cancel-timer vow--timer)
     (setq vow--timer nil))
-  (let ((count 0))
+  (let ((limit (max 1 vow-drain-limit))
+        (count 0))
     (unwind-protect
-        (while (and vow--jobs-head (< count vow-drain-limit))
-          (let ((job (car vow--jobs-head)))
-            (setq vow--jobs-head (cdr vow--jobs-head))
-            (unless vow--jobs-head
-              (setq vow--jobs-tail nil))
-            (setq count (1+ count))
-            (funcall job)))
+        (let ((vow--draining t)
+              (inhibit-quit (or inhibit-quit throw-on-input)))
+          (while (and vow--jobs-head (< count limit))
+            (let ((job (car vow--jobs-head)))
+              (setq vow--jobs-head (cdr vow--jobs-head))
+              (unless vow--jobs-head
+                (setq vow--jobs-tail nil))
+              (setq count (1+ count))
+              (funcall job))))
       (when vow--jobs-head
         (vow--schedule)))))
 
@@ -198,7 +205,12 @@ it still interrupts the command that runs BODY."
     (setf (vow--reactions vow) nil)
     (dolist (job reactions)
       (vow--enqueue job)))
-  (when (and (eq state 'rejected) (not (vow--handled vow)))
+  (when (eq state 'rejected)
+    (vow--queue-rejection-warning vow)))
+
+(defun vow--queue-rejection-warning (vow)
+  "Schedule the warning for rejected VOW when it has no observer."
+  (when (and (zerop (vow--waiters vow)) (not (vow--handled vow)))
     (vow--enqueue
      (lambda ()
        (when (and vow-unhandled-rejection-function
@@ -652,17 +664,29 @@ and sentinels keep running while waiting.  Use this at top level and
 in tests; inside async code, use `vow-await'."
   (let ((vow (vow-resolved vow))
         (deadline (and timeout (+ (float-time) timeout))))
-    (setf (vow--handled vow) t)
-    (while (eq (vow-state vow) 'pending)
-      (let ((remaining (and deadline (- deadline (float-time)))))
-        (when (and remaining (<= remaining 0))
-          (signal 'vow-timeout (list timeout)))
-        (if vow--jobs-head
-            (let ((inhibit-quit t))
-              (vow--drain))
-          (accept-process-output nil (if remaining (min 0.001 remaining) 0.001)))))
+    (when (eq (vow-state vow) 'pending)
+      (cl-incf (vow--waiters vow))
+      (unwind-protect
+          (condition-case err
+              (progn
+                (while (eq (vow-state vow) 'pending)
+                  (let ((remaining (and deadline (- deadline (float-time)))))
+                    (when (and remaining (<= remaining 0))
+                      (signal 'vow-timeout (list timeout)))
+                    (if vow--jobs-head
+                        (vow--drain)
+                      (accept-process-output nil (if remaining (min 0.001 remaining) 0.001)))))
+                (setf (vow--handled vow) t))
+            (quit
+             (when (and (eq (vow-state vow) 'rejected) (equal (vow-value vow) err))
+               (setf (vow--handled vow) t))
+             (signal (car err) (cdr err))))
+        (cl-decf (vow--waiters vow))
+        (when (eq (vow-state vow) 'rejected)
+          (vow--queue-rejection-warning vow))))
     (if (eq (vow-state vow) 'fulfilled)
         (vow-value vow)
+      (setf (vow--handled vow) t)
       (vow--signal (vow-value vow)))))
 
 (defun vow-wait-while-no-input (vow &optional timeout)
@@ -973,7 +997,10 @@ failure replaces the previous reason, keeping it in the error object
     (named-let next ((disposers disposers) (failure failure))
       (if (null disposers)
           (vow-resolved failure)
-        (vow-then (vow-try (car disposers))
+        (vow-then (condition-case err
+                      (funcall (car disposers))
+                    ((debug error) (vow-rejected (vow--reason err)))
+                    (quit (vow-rejected err)))
                   (lambda (_) (next (cdr disposers) failure))
                   (lambda (reason)
                     (next (cdr disposers)
