@@ -410,6 +410,19 @@
          (outer (vow-async (vow-await inner))))
     (eq (vow-wait (vow-catch outer #'identity) 5) reason)))
 
+(defun vow-tests--iterator-end-rejection ()
+  (let ((reason '(iter-end-of-sequence sentinel)))
+    (vow-wait
+     (vow-all-settled
+      (list (vow-async (vow-await (vow-rejected reason)))
+            (vow-async (signal (car reason) (cdr reason)))
+            (vow-async (vow-await nil) reason)
+            (vow-async
+              (condition-case err
+                  (vow-await (vow-rejected reason))
+                (iter-end-of-sequence err)))))
+     5)))
+
 (defun vow-tests--misplaced-await ()
   (mapcar (lambda (form)
             (condition-case err
@@ -447,6 +460,11 @@
             '((rejected (wrong-type-argument listp 1))
               (rejected plain)))
     (:eq (vow-tests--wrapped-rejection-reason) t)
+    (:equal (vow-tests--iterator-end-rejection)
+            '((:status rejected :reason (iter-end-of-sequence sentinel))
+              (:status rejected :reason (iter-end-of-sequence sentinel))
+              (:status fulfilled :value (iter-end-of-sequence sentinel))
+              (:status fulfilled :value (iter-end-of-sequence sentinel))))
     (:equal (vow-tests--misplaced-await)
             (list (format-message
                    "`vow-await' cannot be used inside a nested lambda")

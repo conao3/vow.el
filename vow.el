@@ -718,7 +718,7 @@ TIMEOUT and rejection handling are as in `vow-wait'.  Signal
 
 ;;; Async and await
 
-(defun vow--spawn (iterator &optional enter)
+(defun vow--spawn (iterator &optional enter completion)
   "Run ITERATOR, an iterator of async code, and return a vow for its result.
 ITERATOR yields the vows it awaits and receives a function that
 returns the awaited value or signals the rejection reason.  Each step
@@ -726,7 +726,9 @@ runs in the buffer that was current when the previous step stopped.
 If that buffer was killed, run in a temporary buffer and signal
 `vow-buffer-killed' at the await.  Restore the caller's current buffer
 after each step.  When ENTER is non-nil, call it with a function of no
-arguments to run each step.  Edebug uses it to reenter instrumented code."
+arguments to run each step.  Edebug uses it to reenter instrumented code.
+When COMPLETION is non-nil, ITERATOR prefixes its return value with that
+marker so a user-signaled `iter-end-of-sequence' can be rejected."
   (pcase-let ((`(,vow ,resolve ,reject) (vow-with-resolvers))
               (buffer (current-buffer)))
     (letrec ((run
@@ -754,7 +756,11 @@ arguments to run each step.  Edebug uses it to reenter instrumented code."
                          (funcall step (if (eq state 'fulfilled)
                                            (lambda () value)
                                          (lambda () (vow--signal value)))))))
-                  (iter-end-of-sequence (funcall resolve (cdr err)))
+                  (iter-end-of-sequence
+                   (cond
+                    ((null completion) (funcall resolve (cdr err)))
+                    ((eq (car-safe (cdr err)) completion) (funcall resolve (cddr err)))
+                    (t (funcall reject err))))
                   ((debug error) (funcall reject (vow--reason err)))
                   (quit (funcall reject err)
                         (signal (car err) (cdr err)))))))
@@ -840,19 +846,23 @@ previous step ended in, so that `g' and `c' go on after
     "Return a form that runs BODY as async code and returns a vow.
 When Edebug has instrumented BODY, run each step through
 `edebug-enter' so that stepping continues after `vow-await'."
-    (let ((enter nil))
+    (let ((enter nil)
+          (completion (make-symbol "completion")))
       (pcase body
         (`((edebug-enter ',name ,args #'(lambda () . ,forms)))
          (when (eq (car forms) :closure-dont-trim-context)
            (setq forms (cdr forms)))
          (setq body forms)
          (setq enter `(vow--edebug-enter ',name (lambda () ,args)))))
-      `(vow--spawn
-        (funcall (iter-lambda ()
-                              ,(vow--rewrite
-                                (macroexpand-all (macroexp-progn body)
-                                                 macroexpand-all-environment))))
-        ,@(and enter (list enter))))))
+      `(let ((,completion (make-symbol "vow-completion")))
+         (vow--spawn
+          (funcall
+           (iter-lambda ()
+             (cons ,completion
+                   ,(vow--rewrite
+                     (macroexpand-all (macroexp-progn body)
+                                      macroexpand-all-environment)))))
+          ,enter ,completion)))))
 
 (defmacro vow-await (form)
   "Wait for the vow FORM returns and return its value.
