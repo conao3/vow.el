@@ -1055,6 +1055,41 @@
                     30)
           (nreverse messages))))
 
+(defun vow-tests--child-message-shaped-result ()
+  (let (messages)
+    (let* ((vow (vow-async-start
+                 (lambda ()
+                   (async-send :step 1)
+                   '(:async-message t :value 42))
+                 (lambda (message) (push (plist-get message :step) messages))))
+           (result (condition-case nil (vow-wait vow 5) (vow-timeout 'timeout))))
+      (list result messages))))
+
+(defun vow-tests--child-no-result ()
+  (let* ((before (buffer-list))
+         (vow (vow-async-start (lambda () (kill-emacs 0))))
+         (result (vow-tests--outcome vow)))
+    (vow-wait (vow-delay 0.01) 5)
+    (list result
+          (seq-filter (lambda (buffer)
+                        (string-prefix-p "*emacs" (buffer-name buffer)))
+                      (seq-difference (buffer-list) before #'eq)))))
+
+(defun vow-tests--child-message-error ()
+  (let (messages)
+    (let ((result
+           (vow-tests--outcome
+            (vow-async-start
+             (lambda ()
+               (async-send :step 1)
+               (async-send :step 2)
+               'done)
+             (lambda (message)
+               (push (plist-get message :step) messages)
+               (error "Callback failed"))))))
+      (vow-wait (vow-delay 0.01) 5)
+      (list result messages))))
+
 (vow-defun vow-tests--child-await ()
   (let ((a (vow-await (vow-async-start (lambda () 20))))
         (b (vow-await (vow-async-start (lambda () 22)))))
@@ -1064,6 +1099,9 @@
   '((:equal (vow-tests--child-value) '(t 3))
     (:equal (vow-tests--child-error) '(rejected (wrong-type-argument listp 1)))
     (:equal (vow-tests--child-exit) '(rejected (vow-child-failed exit 3)))
+    (:equal (vow-tests--child-message-shaped-result) '((:async-message t :value 42) (1)))
+    (:equal (vow-tests--child-no-result) '((rejected (vow-child-failed exit 0)) nil))
+    (:equal (vow-tests--child-message-error) '((rejected (error "Callback failed")) (1)))
     (:equal (vow-tests--child-messages) '(done (1 2)))
     (:equal (vow-wait (vow-tests--child-await) 30) 42)))
 

@@ -641,32 +641,46 @@ token's reason.  An already cancelled TOKEN prevents startup."
 The child Emacs is started by `async-start' of the async package,
 so FUNCTION and its value must be printable and readable.  The vow
 is rejected with the error FUNCTION signals in the child, or with
-`vow-child-failed' when the child exits abnormally.  ON-MESSAGE,
+`vow-child-failed' when the child exits without a result.  ON-MESSAGE,
 when non-nil, is called with each message the child sends with
-`async-send'."
+`async-send'.  An error in ON-MESSAGE rejects the vow and stops
+further message delivery."
   (require 'async)
   (vow-new
    (lambda (resolve reject)
-     (set-process-sentinel
-      (async-start function
-                   (lambda (result)
-                     (if (async-message-p result)
-                         (when on-message (funcall on-message result))
-                       (funcall resolve result))))
-      (lambda (process event)
-        (condition-case err
-            (progn
-              (async-when-done process event)
-              (unless (or (process-live-p process)
-                          (and (eq (process-status process) 'exit)
-                               (zerop (process-exit-status process))))
-                (let ((buffer (process-buffer process)))
-                  (when (and (buffer-live-p buffer) (not async-debug))
-                    (kill-buffer buffer)))
-                (funcall reject (list 'vow-child-failed
-                                      (process-status process)
-                                      (process-exit-status process)))))
-          (error (funcall reject err))))))))
+     (let (reading-result reply)
+       (set-process-sentinel
+        (async-start
+         `(lambda ()
+            (condition-case-unless-debug err
+                (list 'vow-child-result 'fulfilled (funcall ',function))
+              (error (list 'vow-child-result 'rejected err))))
+         (lambda (result)
+           (if reading-result
+               (setq reply result)
+             (when (and on-message (async-message-p result))
+               (vow--rejecting (lambda (reason)
+                                 (setq on-message nil)
+                                 (funcall reject reason))
+                 (funcall on-message result))))))
+        (lambda (process event)
+          (unless (process-live-p process)
+            (let ((buffer (process-buffer process))
+                  (status (process-status process))
+                  (code (process-exit-status process)))
+              (unwind-protect
+                  (vow--rejecting reject
+                    (when (and (eq status 'exit) (zerop code))
+                      (setq reading-result t)
+                      (condition-case nil
+                          (async-when-done process event)
+                        ((end-of-file invalid-read-syntax scan-error) nil)))
+                    (pcase reply
+                      (`(vow-child-result fulfilled ,value) (funcall resolve value))
+                      (`(vow-child-result rejected ,reason) (funcall reject reason))
+                      (_ (funcall reject (list 'vow-child-failed status code)))))
+                (when (and (buffer-live-p buffer) (not async-debug))
+                  (kill-buffer buffer)))))))))))
 
 ;;; Blocking wait
 
