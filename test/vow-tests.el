@@ -404,6 +404,12 @@
     (list (vow-tests--outcome (vow-async (vow-await nil) (car 1)))
           (vow-tests--outcome (vow-async (vow-await (vow-rejected 'plain)))))))
 
+(defun vow-tests--wrapped-rejection-reason ()
+  (let* ((reason (list 'vow-rejected 'nested))
+         (inner (vow-async (vow-await (vow-rejected reason))))
+         (outer (vow-async (vow-await inner))))
+    (eq (vow-wait (vow-catch outer #'identity) 5) reason)))
+
 (defun vow-tests--misplaced-await ()
   (mapcar (lambda (form)
             (condition-case err
@@ -440,6 +446,7 @@
     (:equal (vow-tests--body-error)
             '((rejected (wrong-type-argument listp 1))
               (rejected plain)))
+    (:eq (vow-tests--wrapped-rejection-reason) t)
     (:equal (vow-tests--misplaced-await)
             (list (format-message
                    "`vow-await' cannot be used inside a nested lambda")
@@ -897,6 +904,19 @@
          (vow-process-run '("sh" "-c" "printf '\\351' >&2; exit 3")
                           :coding 'no-conversion :decode 'iso-latin-1-unix))))
 
+(defun vow-tests--process-run-binary ()
+  (let* ((bytes (unibyte-string 0 128 233 255))
+         (output (vow-wait (vow-process-run '("cat") :input bytes
+                                            :coding 'no-conversion)
+                           5))
+         (stderr (condition-case err
+                     (vow-wait (vow-process-run '("sh" "-c" "cat >&2; exit 2")
+                                                :input bytes :coding '(binary . binary))
+                               5)
+                   (vow-process-failed (nth 4 err)))))
+    (list (equal output bytes) (multibyte-string-p output)
+          (equal stderr bytes) (multibyte-string-p stderr))))
+
 (defun vow-tests--process-run-merged ()
   (list (vow-tests--outcome
          (vow-process-run '("sh" "-c" "printf out; printf err >&2") :stderr nil))
@@ -973,6 +993,7 @@
     (:equal (vow-tests--process-run-coding)
             '((fulfilled "café\n")
               (rejected (vow-process-failed ("sh" "-c" "printf '\\351' >&2; exit 3") exit 3 "é"))))
+    (:equal (vow-tests--process-run-binary) '(t nil t nil))
     (:equal (vow-tests--process-run-merged)
             '((fulfilled "outerr")
               (rejected (vow-process-failed ("sh" "-c" "printf out; printf err >&2; exit 3")

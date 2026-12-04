@@ -172,11 +172,17 @@ have run.  nil means to do nothing."
 
 ;;; Settlement
 
+(defun vow--wrapped-reason-p (reason)
+  "Return non-nil if REASON has the shape of the rejection wrapper."
+  (and (eq (car-safe reason) 'vow-rejected)
+       (consp (cdr reason))
+       (null (cddr reason))))
+
 (defun vow--reason (err)
   "Return the rejection reason for the error object ERR.
 The reason that `vow--signal' wrapped in `vow-rejected' is unwrapped,
 so that a reason passes through `vow-await' unchanged."
-  (if (and (eq (car err) 'vow-rejected) (consp (cdr err)) (null (cddr err)))
+  (if (vow--wrapped-reason-p err)
       (cadr err)
     err))
 
@@ -240,11 +246,12 @@ When VALUE is a vow, VOW adopts its state."
 
 (defun vow--signal (reason)
   "Signal REASON, the reason of a rejected vow.
-An error object is signaled as is, and any other value is signaled
-as the data of `vow-rejected'."
+Signal an error object directly.  Wrap other values and reasons that
+already have the wrapper's shape in `vow-rejected'."
   (if (and (consp reason)
            (symbolp (car reason))
-           (get (car reason) 'error-conditions))
+           (get (car reason) 'error-conditions)
+           (not (vow--wrapped-reason-p reason)))
       (signal (car reason) (cdr reason))
     (signal 'vow-rejected (list reason))))
 
@@ -516,7 +523,8 @@ string INPUT when non-nil, followed by EOF unless EOF is nil.
 CODING is a coding system or a pair as in `make-process'.
 Multibyte INPUT uses `utf-8-unix' when CODING is nil.  When
 DECODE is non-nil, decode the captured output with that coding
-system.  Use `no-conversion' for CODING to capture raw bytes.
+system.  A read coding of `no-conversion' captures raw bytes in a
+unibyte string before optional decoding.
 
 FILE-HANDLER enables file name handlers in `make-process'.
 MAKE-PROCESS is the function used to start COMMAND and accepts
@@ -533,8 +541,11 @@ token's reason.  An already cancelled TOKEN prevents startup."
    (lambda (resolve reject)
      (if (and token (vow-token-cancelled token))
          (funcall reject (vow--cancellation-reason token))
-       (let ((stdout (generate-new-buffer " *vow-process*"))
-             error-buffer errors process ready exited done)
+       (let* ((read-coding (if (consp coding) (car coding) coding))
+              (binary (and read-coding
+                           (eq (coding-system-base read-coding) 'no-conversion)))
+              (stdout (generate-new-buffer " *vow-process*"))
+              error-buffer errors process ready exited done)
          (cl-labels
              ((cleanup ()
                 (unless done
@@ -574,16 +585,19 @@ token's reason.  An already cancelled TOKEN prevents startup."
                   (finish))))
            (unwind-protect
                (progn
+                 (when binary
+                   (with-current-buffer stdout (set-buffer-multibyte nil)))
                  (when stderr
                    (setq error-buffer (generate-new-buffer " *vow-process-stderr*"))
+                   (when binary
+                     (with-current-buffer error-buffer (set-buffer-multibyte nil)))
                    (unless (and file-handler
                                 (find-file-name-handler default-directory 'make-process))
                      (setq errors (make-pipe-process :name (concat (car command) " stderr")
                                                      :buffer error-buffer :coding coding
                                                      :sentinel #'sentinel))))
                  (let ((coding-system-for-read
-                        (or (and error-buffer (not errors)
-                                 (if (consp coding) (car coding) coding))
+                        (or (and error-buffer (not errors) read-coding)
                             coding-system-for-read))
                        (coding-system-for-write
                         (if (and (not coding) (multibyte-string-p input))
