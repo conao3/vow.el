@@ -100,7 +100,7 @@ have run.  nil means to do nothing."
 
 (define-error 'vow-error "Vow error")
 (define-error 'vow-rejected "Vow rejected" 'vow-error)
-(define-error 'vow-cycle "Vow resolved with itself" 'vow-error)
+(define-error 'vow-cycle "Vow resolution cycle" 'vow-error)
 (define-error 'vow-aggregate "All vows were rejected" 'vow-error)
 (define-error 'vow-timeout "Timed out waiting for a vow" 'vow-error)
 (define-error 'vow-interrupted "Interrupted by input" 'vow-error)
@@ -117,6 +117,7 @@ have run.  nil means to do nothing."
   (state 'pending :documentation "One of `pending', `fulfilled' or `rejected'.")
   (value nil :documentation "The fulfilled value or the rejection reason.")
   (-reactions nil :documentation "Jobs to queue on settlement, newest first.")
+  (-adopting nil :documentation "Vow whose settlement this pending vow adopts.")
   (-handled nil :documentation "Non-nil when the rejection is handled.")
   (-waiters 0 :documentation "Number of blocking waits for the pending vow."))
 
@@ -206,7 +207,8 @@ it still interrupts the command that runs BODY."
 (defun vow--settle (vow state value)
   "Settle VOW to STATE with VALUE and queue its reactions."
   (setf (vow-state vow) state
-        (vow-value vow) value)
+        (vow-value vow) value
+        (vow--adopting vow) nil)
   (let ((reactions (nreverse (vow--reactions vow))))
     (setf (vow--reactions vow) nil)
     (dolist (job reactions)
@@ -232,17 +234,24 @@ FUNCTION always runs from the job queue."
         (push job (vow--reactions vow))
       (vow--enqueue job))))
 
+(defun vow--adoption-cycle-p (vow target)
+  "Return non-nil if adopting TARGET would create a cycle for VOW."
+  (while (and target (not (eq vow target)))
+    (setq target (vow--adopting target)))
+  (eq vow target))
+
 (defun vow--resolve (vow value)
   "Resolve VOW with VALUE by the Promises/A+ resolution procedure.
-When VALUE is a vow, VOW adopts its state."
+When VALUE is a vow, VOW adopts its state unless that creates a cycle."
   (cond
-   ((eq vow value)
+   ((not (vow-p value))
+    (vow--settle vow 'fulfilled value))
+   ((vow--adoption-cycle-p vow value)
     (vow--settle vow 'rejected (list 'vow-cycle)))
-   ((vow-p value)
-    (vow--subscribe value (lambda (state result)
-                            (vow--settle vow state result))))
    (t
-    (vow--settle vow 'fulfilled value))))
+    (setf (vow--adopting vow) value)
+    (vow--subscribe value (lambda (state result)
+                            (vow--settle vow state result))))))
 
 (defun vow--signal (reason)
   "Signal REASON, the reason of a rejected vow.
@@ -1082,6 +1091,7 @@ this inside async code; it is `await using' of ECMAScript 2027."
         (value (make-symbol "value"))
         (failure (make-symbol "failure"))
         (normal-or-caught (make-symbol "normal-or-caught"))
+        (resource (make-symbol "resource"))
         (err (make-symbol "err")))
     `(let ((,stack (vow-stack-new))
            (,value nil)
@@ -1094,7 +1104,9 @@ this inside async code; it is `await using' of ECMAScript 2027."
                        (let* ,(mapcar
                                (pcase-lambda (`(,var ,init . ,disposer))
                                  `(,var ,(if disposer
-                                             `(vow-stack-adopt ,stack ,init ,(car disposer))
+                                             `(let ((,resource ,init))
+                                                (when ,resource
+                                                  (vow-stack-adopt ,stack ,resource ,(car disposer))))
                                            `(vow-stack-use ,stack ,init))))
                                bindings)
                          ,@body))

@@ -119,6 +119,16 @@
       (setq next (vow-then (vow-resolved 1) (lambda (_) next)))
       (vow-tests--outcome next))))
 
+(defun vow-tests--adoption-cycle ()
+  (pcase-let ((`(,a ,resolve-a ,_) (vow-with-resolvers))
+              (`(,b ,resolve-b ,_) (vow-with-resolvers))
+              (`(,c ,resolve-c ,_) (vow-with-resolvers)))
+    (funcall resolve-a b)
+    (funcall resolve-b c)
+    (let ((all (vow-all-settled (list a b c))))
+      (funcall resolve-c a)
+      (vow-wait all 0.1))))
+
 (defun vow-tests--executor-error ()
   (vow-tests--quietly
     (vow-tests--outcome (vow-new (lambda (_resolve _reject) (car 1))))))
@@ -140,6 +150,10 @@
             '(((fulfilled 42) (rejected reason))
               ((fulfilled 42) (rejected reason))))
     (:equal (vow-tests--cycle) '(rejected (vow-cycle)))
+    (:equal (vow-tests--adoption-cycle)
+            '((:status rejected :reason (vow-cycle))
+              (:status rejected :reason (vow-cycle))
+              (:status rejected :reason (vow-cycle))))
     (:equal (vow-tests--executor-error)
             '(rejected (wrong-type-argument listp 1)))
     (:eq (vow-tests--resolved-identity) t)))
@@ -677,6 +691,17 @@
                       (reverse (car log)))))
             '(nil body dispose))))
 
+(defun vow-tests--using-nil-resource ()
+  (let (calls)
+    (list (vow-wait (vow-async
+                      (vow-using ((empty (progn (push 'init calls) nil)
+                                         (progn (push 'disposer calls) #'ignore))
+                                  (value 'present
+                                         (lambda (resource) (push resource calls))))
+                        (list empty value)))
+                    5)
+          (nreverse calls))))
+
 (defun vow-tests--using-buffer ()
   (let (buffer)
     (vow-wait
@@ -776,6 +801,7 @@
             '((fulfilled 3 (body c-value b a))
               (rejected (error "Body") (body c-value b a))
               (rejected (error "Dispose bad") (body c-value bad a))))
+    (:equal (vow-tests--using-nil-resource) '((nil present) (init present)))
     (:eq (vow-tests--using-buffer) nil)
     (:equal (vow-tests--stack)
             '((fulfilled nil) (deferred adopted used) t vow-disposed (fulfilled nil)

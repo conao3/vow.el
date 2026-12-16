@@ -289,7 +289,7 @@ that Edebug shows while stepping.
 | Error                | Signaled when                                                   |
 |----------------------+-----------------------------------------------------------------|
 | =vow-rejected=       | a vow rejected with a non-error reason is awaited or waited     |
-| =vow-cycle=          | a vow is resolved with itself (the rejection reason)            |
+| =vow-cycle=          | resolving a vow would create a cycle (the rejection reason)      |
 | =vow-aggregate=      | all vows given to =vow-any= are rejected (the rejection reason) |
 | =vow-timeout=        | either wait function times out                                 |
 | =vow-interrupted=    | input interrupts =vow-wait-while-no-input=                      |
