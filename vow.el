@@ -366,6 +366,45 @@ A nil TOKEN is ignored."
   "Return TOKEN's reason, falling back to `vow-cancelled'."
   (or (vow-token-reason token) (list 'vow-cancelled)))
 
+(defun vow-token-any (tokens)
+  "Return a token cancelled when any of TOKENS is cancelled.
+TOKENS is a sequence of tokens; nil entries are ignored.  If some
+are already cancelled, use the reason of the first such token in
+sequence order.  Otherwise use the reason of the first to cancel.
+Cancelling the result removes its callbacks from TOKENS and does
+not cancel any of them."
+  (let* ((sources (seq-uniq (delq nil (append tokens nil)) #'eq))
+         (combined (vow-token-create))
+         (cancelled (seq-find #'vow-token-cancelled sources)))
+    (cond
+     (cancelled
+      (vow-token-cancel combined (vow--cancellation-reason cancelled)))
+     (sources
+      (let (subscriptions)
+        (vow-token-add
+         combined
+         (lambda ()
+           (pcase-dolist (`(,token . ,callback) subscriptions)
+             (vow-token-remove token callback))
+           (setq subscriptions nil)))
+        (dolist (source sources)
+          (let* ((token source)
+                 (callback (lambda ()
+                             (vow-token-cancel combined (vow--cancellation-reason token)))))
+            (push (cons token callback) subscriptions)
+            (vow-token-add token callback))))))
+    combined))
+
+(defun vow-token-timeout (seconds &optional reason)
+  "Return a token that is cancelled after SECONDS.
+REASON defaults to (vow-timeout SECONDS).  Cancelling or disposing
+the token before then removes its timer."
+  (let* ((token (vow-token-create))
+         (timer (run-at-time seconds nil #'vow-token-cancel token
+                             (or reason (list 'vow-timeout seconds)))))
+    (vow-token-add token (lambda () (cancel-timer timer)))
+    token))
+
 (defun vow-delay (seconds &optional value token)
   "Return a vow fulfilled with VALUE after SECONDS.
 If TOKEN is cancelled before the timer fires, cancel the timer

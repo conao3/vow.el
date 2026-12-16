@@ -142,6 +142,8 @@ place.  The default reason is =(vow-cancelled)=.
 | Function                                      | Returns or does                                                    |
 |-----------------------------------------------+--------------------------------------------------------------------|
 | =(vow-token-create)=                          | return a new uncancelled token                                     |
+| =(vow-token-any TOKENS)=                       | cancel a new token when any input token cancels                     |
+| =(vow-token-timeout SECONDS &optional REASON)= | cancel a new token after SECONDS; default reason =(vow-timeout SECONDS)= |
 | =(vow-token-p OBJECT)=                        | return non-nil if OBJECT is a token                                |
 | =(vow-token-cancelled TOKEN)=                  | return non-nil if TOKEN was cancelled                              |
 | =(vow-token-reason TOKEN)=                     | return the cancellation reason, or nil before cancellation        |
@@ -160,6 +162,18 @@ registered with =vow-using= or =vow-stack-use= to cancel it on disposal.
          (delay (vow-delay 30 "done" token)))
     (vow-catch delay (lambda (reason) (message "%S" reason)))
     (vow-token-cancel token))
+#+end_src
+
+Combine a caller's cancellation token with a deadline using
+=vow-token-any=. Cancelling the combined token detaches it from the
+inputs without cancelling them. Dispose the deadline token when the
+operation is done so an outstanding timer is cancelled.
+
+#+begin_src emacs-lisp
+  (vow-defun my-run-with-deadline (command caller-token)
+    (vow-using ((deadline (vow-token-timeout 5))
+                (token (vow-token-any (list caller-token deadline))))
+      (vow-await (vow-process-run command :token token))))
 #+end_src
 
 ** Processes
@@ -291,7 +305,7 @@ that Edebug shows while stepping.
 | =vow-rejected=       | a vow rejected with a non-error reason is awaited or waited     |
 | =vow-cycle=          | resolving a vow would create a cycle (the rejection reason)      |
 | =vow-aggregate=      | all vows given to =vow-any= are rejected (the rejection reason) |
-| =vow-timeout=        | either wait function times out                                 |
+| =vow-timeout=        | a wait function or a timeout token reaches its deadline          |
 | =vow-interrupted=    | input interrupts =vow-wait-while-no-input=                      |
 | =vow-cancelled=      | a token cancels an operation with its default reason           |
 | =vow-buffer-killed=  | the buffer of async code was killed while it waited             |
