@@ -751,7 +751,10 @@ in tests; inside async code, use `vow-await'."
                       (signal 'vow-timeout (list timeout)))
                     (if vow--jobs-head
                         (vow--drain)
-                      (accept-process-output nil (if remaining (min 0.001 remaining) 0.001)))))
+                      ;; Run due timers before committing to a timed wait.
+                      (accept-process-output nil 0)
+                      (when (and (eq (vow-state vow) 'pending) (not vow--jobs-head))
+                        (accept-process-output nil (if remaining (min 0.001 remaining) 0.001))))))
                 (setf (vow--handled vow) t))
             (quit
              (when (and (eq (vow-state vow) 'rejected) (equal (vow-value vow) err))
