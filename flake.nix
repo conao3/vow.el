@@ -6,6 +6,7 @@
     flake-parts.url = "github:hercules-ci/flake-parts";
     treefmt-nix.url = "github:numtide/treefmt-nix";
     keg.url = "github:conao3/keg.el";
+    elsmith.url = "github:conao3/rust-elsmith";
   };
 
   outputs =
@@ -45,7 +46,9 @@
             packages = [
               emacs
               pkgs.gnumake
+              pkgs.jq
               inputs.keg.packages.${system}.default
+              inputs.elsmith.packages.${system}.default
             ];
           };
 
