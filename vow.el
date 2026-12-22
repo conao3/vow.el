@@ -138,7 +138,7 @@ have run.  nil means to do nothing."
 
 (defun vow--schedule ()
   "Start the timer that drains the job queue unless it is running."
-  (unless (or vow--timer vow--draining)
+  (unless (or vow--draining (and vow--timer (memq vow--timer timer-list)))
     (setq vow--timer (run-at-time 0 nil #'vow--drain))))
 
 (defun vow--enqueue (job)
@@ -166,26 +166,54 @@ have run.  nil means to do nothing."
               (unless vow--jobs-head
                 (setq vow--jobs-tail nil))
               (setq count (1+ count))
-              (funcall job))))
+              (condition-case err
+                  (funcall job)
+                ((debug error)
+                 (condition-case nil
+                     (display-warning
+                      'vow
+                      (format "Error in job queue: %s"
+                              (error-message-string err))
+                      :error)
+                   (error
+                    (ignore-errors
+                      (message "Error in job queue: %S" err)))))))))
       (when vow--jobs-head
         (vow--schedule)))))
 
 
 ;;; Settlement
 
+(defvar vow--wrapped-tag (make-symbol "vow-wrapped")
+  "Marker recorded for `vow-rejected' wrappers created by `vow--signal'.")
+
+(defvar vow--signal-table (make-hash-table :test 'eq :weakness 'key)
+  "Weak table mapping error data lists signaled by `vow--signal' to origins.")
+
 (defun vow--wrapped-reason-p (reason)
-  "Return non-nil if REASON has the shape of the rejection wrapper."
+  "Return non-nil if REASON was wrapped in `vow-rejected' by `vow--signal'."
   (and (eq (car-safe reason) 'vow-rejected)
        (consp (cdr reason))
-       (null (cddr reason))))
+       (null (cddr reason))
+       (eq (gethash (cdr reason) vow--signal-table) vow--wrapped-tag)))
 
 (defun vow--reason (err)
   "Return the rejection reason for the error object ERR.
 The reason that `vow--signal' wrapped in `vow-rejected' is unwrapped,
 so that a reason passes through `vow-await' unchanged."
-  (if (vow--wrapped-reason-p err)
-      (cadr err)
-    err))
+  (cond
+   ((vow--wrapped-reason-p err)
+    (cadr err))
+   ((consp (cdr-safe err))
+    (let ((origin (gethash (cdr err) vow--signal-table)))
+      (if (and (consp origin)
+               (not (eq origin vow--wrapped-tag))
+               (eq (car origin) (car err))
+               (eq (cadr origin) (cadr err))
+               (eq (cddr origin) (cddr err)))
+          origin
+        err)))
+   (t err)))
 
 (defmacro vow--rejecting (reject &rest body)
   "Run BODY and call REJECT with the error object of a signal in it.
@@ -255,14 +283,20 @@ When VALUE is a vow, VOW adopts its state unless that creates a cycle."
 
 (defun vow--signal (reason)
   "Signal REASON, the reason of a rejected vow.
-Signal an error object directly.  Wrap other values and reasons that
-already have the wrapper's shape in `vow-rejected'."
+An error object is signaled as is, and any other value is wrapped as
+the data of `vow-rejected'."
   (if (and (consp reason)
            (symbolp (car reason))
-           (get (car reason) 'error-conditions)
-           (not (vow--wrapped-reason-p reason)))
-      (signal (car reason) (cdr reason))
-    (signal 'vow-rejected (list reason))))
+           (get (car reason) 'error-conditions))
+      (let ((data (if (consp (cdr reason))
+                      (let ((copy (cons (cadr reason) (cddr reason))))
+                        (puthash copy reason vow--signal-table)
+                        copy)
+                    (cdr reason))))
+        (signal (car reason) data))
+    (let ((data (list reason)))
+      (puthash data vow--wrapped-tag vow--signal-table)
+      (signal 'vow-rejected data))))
 
 
 ;;; Construction
@@ -745,6 +779,8 @@ in tests; inside async code, use `vow-await'."
       (unwind-protect
           (condition-case err
               (progn
+                (when vow--jobs-head
+                  (vow--drain))
                 (while (eq (vow-state vow) 'pending)
                   (let ((remaining (and deadline (- deadline (float-time)))))
                     (when (and remaining (<= remaining 0))

@@ -137,6 +137,19 @@
   (let ((vow (vow-delay 0)))
     (eq vow (vow-resolved vow))))
 
+(defun vow-tests--direct-vow-rejected-signal ()
+  (vow-tests--quietly
+    (list (vow-tests--outcome
+           (vow-try (lambda () (signal 'vow-rejected '(foo)))))
+          (vow-tests--outcome
+           (vow-then (vow-resolved 1)
+                     (lambda (_) (signal 'vow-rejected '(foo)))))
+          (vow-tests--outcome
+           (vow-async (signal 'vow-rejected '(foo))))
+          (condition-case err
+              (vow-wait (vow-try (lambda () (signal 'vow-rejected '(foo)))) 1)
+            (vow-rejected err)))))
+
 (cort-deftest vow/aplus
   '((:equal (vow-tests--settle-once)
             '((fulfilled 1) (rejected no) (fulfilled adopted)))
@@ -156,7 +169,12 @@
               (:status rejected :reason (vow-cycle))))
     (:equal (vow-tests--executor-error)
             '(rejected (wrong-type-argument listp 1)))
-    (:eq (vow-tests--resolved-identity) t)))
+    (:eq (vow-tests--resolved-identity) t)
+    (:equal (vow-tests--direct-vow-rejected-signal)
+            '((rejected (vow-rejected foo))
+              (rejected (vow-rejected foo))
+              (rejected (vow-rejected foo))
+              (vow-rejected foo)))))
 
 
 ;;; Finally and combinators
@@ -332,6 +350,36 @@
               (quit err))
             (vow-state next) (vow-value next)))))
 
+(defun vow-tests--drain-isolates-job-error ()
+  (let ((after-ran nil)
+        (warned nil)
+        (vow-unhandled-rejection-function
+         (lambda (_) (error "Unhandled hook boom"))))
+    (cl-letf (((symbol-function 'display-warning)
+               (lambda (type message &rest _)
+                 (push (list type message) warned))))
+      (vow-rejected 'unobserved)
+      (vow--enqueue (lambda () (setq after-ran t)))
+      (list (vow-wait (vow-delay 0.01 'ok) 1)
+            after-ran
+            (length warned)
+            (caar warned)))))
+
+(defun vow-tests--schedule-after-timer-cancel ()
+  (let ((log nil))
+    (vow--enqueue (lambda () (push 1 log)))
+    (when vow--timer
+      (cancel-timer vow--timer))
+    (vow--enqueue (lambda () (push 2 log)))
+    (accept-process-output nil 0.02)
+    (unwind-protect
+        (nreverse log)
+      (when vow--jobs-head
+        (vow--drain)))))
+
+(defun vow-tests--wait-zero-timeout-drains ()
+  (vow-wait (vow-then (vow-resolved 1) #'1+) 0))
+
 (cort-deftest vow/wait
   '((:equal (vow-tests--wait-signals)
             '((arith-error) (vow-rejected plain) (vow-timeout 0.05)))
@@ -347,7 +395,10 @@
     (:equal (vow-tests--wait-while-no-input) '(t nil (vow-timeout 0.01)))
     (:equal (vow-tests--wait-input t)
             '(vow-interrupted (started finished) fulfilled done))
-    (:equal (vow-tests--wait-input-quit) '((quit) rejected (quit)))))
+    (:equal (vow-tests--wait-input-quit) '((quit) rejected (quit)))
+    (:equal (vow-tests--drain-isolates-job-error) '(ok t 1 vow))
+    (:equal (vow-tests--schedule-after-timer-cancel) '(1 2))
+    (:equal (vow-tests--wait-zero-timeout-drains) 2)))
 
 
 ;;; Async and await
