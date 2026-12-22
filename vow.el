@@ -27,10 +27,13 @@
 ;; and async/await built on top of them.
 ;;
 ;; A vow is pending, fulfilled or rejected, and settles only once.
-;; Handlers registered with `vow-then' always run asynchronously, in
-;; the order they were registered, from a job queue drained by a timer.
-;; A rejection reason is usually an error object (ERROR-SYMBOL . DATA),
-;; and an error signaled in a handler rejects the vow it returns.
+;; Vow resolution adopts other `vow' objects (`vow-p').  Handlers
+;; registered with `vow-then' always run asynchronously, in the order
+;; they were registered, from a job queue drained by a timer.  In
+;; batch scripts (`emacs --batch'), call `vow-wait' on the final vow
+;; before exiting so queued jobs run.  A rejection reason is usually
+;; an error object (ERROR-SYMBOL . DATA), and an error signaled in a
+;; handler rejects the vow it returns.
 ;;
 ;;   (vow-then (vow-delay 1 "done")
 ;;             (lambda (value) (message "%s" value)))
@@ -50,12 +53,13 @@
 ;;       (concat a b)))
 ;;
 ;; The async forms are built on generator.el.  `vow-await' cannot
-;; appear inside a nested lambda or a cleanup form of `unwind-protect',
-;; and the macro expansion signals an error for them.  The current
-;; buffer, `save-current-buffer', `with-current-buffer' and
-;; `save-excursion' are kept across `vow-await'.  A dynamic binding made
-;; around `vow-await' is in effect only while the async code runs, and
-;; it is made again when the code resumes.
+;; appear outside an async form, or inside `save-restriction', a nested
+;; lambda, or a cleanup form of `unwind-protect'; macro expansion
+;; signals an error for them.  The current buffer,
+;; `save-current-buffer', `with-current-buffer' and `save-excursion'
+;; are kept across `vow-await'.  A dynamic binding made around
+;; `vow-await' is in effect only while the async code runs, and it is
+;; made again when the code resumes.
 ;;
 ;; vow also provides the later additions of ECMAScript: `vow-try'
 ;; (`Promise.try'), `vow-from-async' (`Array.fromAsync'), `vow-using'
@@ -113,7 +117,9 @@ have run.  nil means to do nothing."
 
 (cl-defstruct (vow (:constructor vow--make)
                    (:copier nil))
-  "A promise that settles once to a fulfilled value or a rejection reason."
+  "A promise that settles once to a fulfilled value or a rejection reason.
+Read `vow-state' and `vow-value' to inspect settlement; do not mutate
+them with `setf'."
   (state 'pending :documentation "One of `pending', `fulfilled' or `rejected'.")
   (value nil :documentation "The fulfilled value or the rejection reason.")
   (-reactions nil :documentation "Jobs to queue on settlement, newest first.")
@@ -404,8 +410,11 @@ A nil TOKEN is ignored."
 TOKENS is a sequence of tokens; nil entries are ignored.  If some
 are already cancelled, use the reason of the first such token in
 sequence order.  Otherwise use the reason of the first to cancel.
-Cancelling the result removes its callbacks from TOKENS and does
-not cancel any of them."
+Cancelling or disposing the result removes its callbacks from TOKENS
+and does not cancel any of them.  Always dispose or cancel the
+returned token (for example with `vow-using' or `vow-dispose') when
+the operation finishes so callbacks do not accumulate on long-lived
+source tokens."
   (let* ((sources (seq-uniq (delq nil (append tokens nil)) #'eq))
          (combined (vow-token-create))
          (cancelled (seq-find #'vow-token-cancelled sources)))
@@ -818,11 +827,16 @@ stops the child Emacs."
 ;;; Blocking wait
 
 (defun vow-wait (vow &optional timeout)
-  "Wait for VOW to settle and return its value.
-When VOW is rejected, signal its reason.  When TIMEOUT seconds pass
-before VOW settles, signal `vow-timeout'.  Timers, process filters
-and sentinels keep running while waiting.  Use this at top level and
-in tests; inside async code, use `vow-await'."
+  "Wait synchronously for VOW to settle and return its value.
+When VOW is rejected, signal its reason (wrapping a non-error reason
+as (vow-rejected REASON)).  When TIMEOUT seconds pass before VOW
+settles, signal (vow-timeout TIMEOUT).  Timers, process filters and
+sentinels keep running while waiting.  \\[keyboard-quit] while idle
+between jobs interrupts `vow-wait' and leaves VOW pending in the
+background (pass a `vow-token' to cancel the operation itself), while
+\\[keyboard-quit] inside a running job rejects that job's vow with
+\(quit) and signals `quit' again.  Use this at top level, at the end
+of batch scripts, and in tests; inside async code, use `vow-await'."
   (let ((vow (vow-resolved vow))
         (deadline (and timeout (+ (float-time) timeout))))
     (when (eq (vow-state vow) 'pending)
@@ -1178,7 +1192,10 @@ with a docstring and an `interactive' form."
 (defmacro vow-defun (name arglist &rest body)
   "Define NAME as a function of ARGLIST that runs BODY as async code.
 The function returns a vow for the value of BODY.  BODY may start
-with a docstring, a `declare' form and an `interactive' form."
+with a docstring, a `declare' form and an `interactive' form.  To
+autoload an interactive command defined with `vow-defun', write an
+explicit autoload form such as:
+  ;;;###autoload (autoload \\='NAME \"FILE\" \"DOC\" t)"
   (declare (doc-string 3) (indent 2)
            (debug (&define name lambda-list lambda-doc
                            [&optional ("declare" def-declarations)]

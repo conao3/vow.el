@@ -1822,4 +1822,81 @@
               (vow-tests--fake (1) continue)
               (vow-tests--fake (1) Go-nonstop)))))
 
+
+;;; Documentation parity
+
+(defun vow-tests--readme-path ()
+  (expand-file-name
+   "README.org"
+   (file-name-directory (or (locate-library "vow.el") default-directory))))
+
+(defun vow-tests--public-symbol-defined-p (sym)
+  (and sym
+       (or (fboundp sym)
+           (boundp sym)
+           (and (get sym 'error-conditions) t)
+           (and (fboundp 'cl-find-class) (cl-find-class sym) t))))
+
+(defun vow-tests--readme-covers-public-symbols ()
+  (with-temp-buffer
+    (emacs-lisp-mode)
+    (insert-file-contents (vow-tests--readme-path))
+    (let (missing)
+      (mapatoms
+       (lambda (sym)
+         (let ((name (symbol-name sym)))
+           (when (and (string-prefix-p "vow-" name)
+                      (not (string-prefix-p "vow-tests-" name))
+                      (not (string-search "--" name))
+                      (vow-tests--public-symbol-defined-p sym))
+             (goto-char (point-min))
+             (unless (re-search-forward
+                      (concat "\\(?:\\`\\|[^[:alnum:]-]\\)" (regexp-quote name) "\\(?:\\'\\|[^[:alnum:]-]\\)") nil t)
+               (push name missing))))))
+      (sort missing #'string<))))
+
+(defun vow-tests--readme-table-symbols-defined ()
+  (with-temp-buffer
+    (emacs-lisp-mode)
+    (insert-file-contents (vow-tests--readme-path))
+    (let (unknown)
+      (goto-char (point-min))
+      (while (not (eobp))
+        (let ((line (buffer-substring-no-properties
+                     (line-beginning-position) (line-end-position))))
+          (when (and (string-match-p "\\`[ \t]*|" line)
+                     (not (string-match-p "\\`[ \t]*|-" line)))
+            (let ((start 0))
+              (while (string-match "\\(?:\\`\\|[^[:alnum:]-]\\)\\(vow-[[:alnum:]-]+\\)" line start)
+                (let* ((name (match-string 1 line))
+                       (sym (intern-soft name)))
+                  (setq start (match-end 0))
+                  (unless (vow-tests--public-symbol-defined-p sym)
+                    (push name unknown)))))))
+        (forward-line 1))
+      (sort (seq-uniq unknown) #'string<))))
+
+(defun vow-tests--readme-nav-anchors ()
+  (with-temp-buffer
+    (insert-file-contents (vow-tests--readme-path))
+    (let (headings broken)
+      (goto-char (point-min))
+      (while (re-search-forward "^\\*+ +\\(.+\\)$" nil t)
+        (let* ((title (downcase (string-trim (match-string 1))))
+               (slug (replace-regexp-in-string
+                      "[^a-z0-9-]+" ""
+                      (replace-regexp-in-string "[ \t]+" "-" title))))
+          (push slug headings)))
+      (goto-char (point-min))
+      (while (re-search-forward "href=\"#\\([^\"]+\\)\"" nil t)
+        (let ((anchor (match-string 1)))
+          (unless (member anchor headings)
+            (push anchor broken))))
+      (nreverse broken))))
+
+(cort-deftest vow/docs
+  '((:equal (vow-tests--readme-covers-public-symbols) nil)
+    (:equal (vow-tests--readme-table-symbols-defined) nil)
+    (:equal (vow-tests--readme-nav-anchors) nil)))
+
 ;;; vow-tests.el ends here
