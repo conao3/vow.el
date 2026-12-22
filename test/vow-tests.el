@@ -29,6 +29,7 @@
 
 ;;; Code:
 
+(require 'bytecomp)
 (require 'cort)
 (require 'edebug)
 (require 'vow)
@@ -188,7 +189,34 @@
              (vow-finally (vow-rejected 'r) (lambda () (vow-delay 0.01))))
             (vow-tests--outcome
              (vow-finally (vow-resolved 1) (lambda () (error "In finally"))))
+            (vow-tests--outcome
+             (vow-finally (vow-resolved 'ok)
+                          (lambda () (vow-rejected 'cleanup-rejected))))
+            (vow-tests--outcome
+             (vow-finally (vow-rejected 'orig)
+                          (lambda () (vow-rejected 'double-rejected))))
+            (vow-tests--outcome
+             (vow-finally (vow-rejected 'orig)
+                          (lambda () (error "Double boom"))))
             log))))
+
+(defun vow-tests--combinator-vectors-and-nils ()
+  (vow-tests--quietly
+    (let ((empty-race (vow-race [])))
+      (vow-wait (vow-delay 0.01) 1)
+      (list (vow-tests--outcome (vow-all (vector 1 nil (vow-resolved 3))))
+            (vow-tests--outcome (vow-all []))
+            (vow-tests--outcome (vow-all (vector 1 (vow-rejected nil))))
+            (vow-tests--outcome
+             (vow-all-settled (vector (vow-resolved nil) (vow-rejected nil))))
+            (vow-tests--outcome (vow-all-settled []))
+            (vow-tests--outcome (vow-race (vector nil 2)))
+            (vow-tests--outcome (vow-race (vector (vow-rejected nil) 2)))
+            (vow-state empty-race)
+            (vow-tests--outcome (vow-any (vector (vow-rejected nil) nil)))
+            (vow-tests--outcome
+             (vow-any (vector (vow-rejected nil) (vow-rejected 'b))))
+            (vow-tests--outcome (vow-any []))))))
 
 (defun vow-tests--all ()
   (vow-tests--quietly
@@ -214,7 +242,9 @@
 
 (cort-deftest vow/combinators
   '((:equal (vow-tests--finally)
-            '((fulfilled 1) (rejected r) (rejected (error "In finally")) (ran)))
+            '((fulfilled 1) (rejected r) (rejected (error "In finally"))
+              (rejected cleanup-rejected) (rejected double-rejected)
+              (rejected (error "Double boom")) (ran)))
     (:equal (vow-tests--all)
             '((fulfilled (1 2 3)) (fulfilled nil) (rejected r)))
     (:equal (vow-tests--all-settled)
@@ -223,6 +253,19 @@
     (:equal (vow-tests--race) '((fulfilled fast) (rejected r) 1))
     (:equal (vow-tests--any)
             '((fulfilled ok) (rejected (vow-aggregate (a b)))
+              (rejected (vow-aggregate nil))))
+    (:equal (vow-tests--combinator-vectors-and-nils)
+            '((fulfilled (1 nil 3))
+              (fulfilled nil)
+              (rejected nil)
+              (fulfilled ((:status fulfilled :value nil)
+                          (:status rejected :reason nil)))
+              (fulfilled nil)
+              (fulfilled nil)
+              (rejected nil)
+              pending
+              (fulfilled nil)
+              (rejected (vow-aggregate (nil b)))
               (rejected (vow-aggregate nil))))))
 
 
@@ -599,6 +642,17 @@
      (let ((inner (vow-async (* 2 (vow-await (vow-delay 0 3))))))
        (+ 1 (vow-await inner))))))
 
+(defun vow-tests--many-sync-awaits ()
+  (let ((vow-drain-limit 500)
+        (max-lisp-eval-depth 400))
+    (vow-wait
+     (vow-async
+       (let ((i 0))
+         (while (< i 6000)
+           (setq i (1+ (vow-await i))))
+         i))
+     10)))
+
 (cort-deftest vow/async
   '((:equal (vow-wait (vow-tests--add 1 2)) 3)
     (:equal (vow-wait (vow-tests--catch)) '(caught (arith-error)))
@@ -637,6 +691,7 @@
     (:equal (vow-tests--walker-special-names) '(1 1 5 15 yes))
     (:equal (vow-tests--compiled) '(t 42))
     (:equal (vow-tests--nested-async) 7)
+    (:equal (vow-tests--many-sync-awaits) 6000)
     (:equal (documentation 'vow-tests--add) "Add A and B after awaiting them.")
     (:eq (commandp 'vow-tests--command) t)))
 
@@ -723,18 +778,47 @@
 (defconst vow-tests--file-source
   ";;; -*- lexical-binding: t; -*-
 (require 'vow)
+(defvar vow-tests-file--disposed nil)
 (defmacro vow-tests-file--await-twice (form)
   `(+ (vow-await ,form) (vow-await ,form)))
 (vow-defun vow-tests-file--run (x)
-  (with-temp-buffer
-    (vow-tests-file--await-twice (vow-delay 0 x))))
+  (setq vow-tests-file--disposed nil)
+  (let ((helper (vow-lambda (n)
+                  (condition-case val
+                      (vow-await (vow-delay 0 n))
+                    (error 0)
+                    (:success (+ val (vow-await (vow-resolved 1))))))))
+    (vow-using ((buf (generate-new-buffer \" vow-tests-compiled\"))
+                (_tag 'custom (lambda (v) (push v vow-tests-file--disposed))))
+      (let (after-point orig-buf)
+        (save-current-buffer
+          (set-buffer buf)
+          (insert \"abc\")
+          (goto-char 2)
+          (save-excursion
+            (goto-char (point-max))
+            (vow-await (vow-delay 0))
+            (insert \"Z\"))
+          (setq after-point (point)))
+        (setq orig-buf (current-buffer))
+        (let ((recovered
+               (condition-case nil
+                   (vow-await (vow-rejected '(arith-error)))
+                 (arith-error
+                  (save-excursion
+                    (vow-await (funcall helper x)))))))
+          (list (+ (vow-tests-file--await-twice (vow-delay 0 x)) recovered)
+                after-point
+                (not (eq orig-buf buf))
+                (with-current-buffer buf (buffer-string))))))))
 "
   "Source of the file byte-compiled in the tests.")
 
 (defun vow-tests--compiled-file ()
   (let* ((dir (make-temp-file "vow-tests" t))
          (file (expand-file-name "vow-tests-file.el" dir))
-         (byte-compile-log-buffer " vow-tests-compile-log"))
+         (byte-compile-log-buffer " vow-tests-compile-log")
+         (byte-compile-error-on-warn t))
     (unwind-protect
         (progn
           (with-temp-file file (insert vow-tests--file-source))
@@ -742,8 +826,39 @@
             (load (byte-compile-dest-file file) nil t)
             (list compiled
                   (compiled-function-p (symbol-function 'vow-tests-file--run))
-                  (vow-wait (funcall 'vow-tests-file--run 21) 5))))
+                  (vow-wait (funcall 'vow-tests-file--run 10) 5)
+                  (symbol-value 'vow-tests-file--disposed))))
+      (when (get-buffer byte-compile-log-buffer)
+        (kill-buffer byte-compile-log-buffer))
       (delete-directory dir t))))
+
+(defun vow-tests--save-excursion-marker ()
+  (with-temp-buffer
+    (insert "abcdef")
+    (goto-char 4)
+    (let ((orig-point-marker (symbol-function 'point-marker))
+          captured)
+      (pcase-let ((`(,gate ,open ,_) (vow-with-resolvers)))
+        (let ((vow (cl-letf (((symbol-function 'point-marker)
+                              (lambda (&rest args)
+                                (let ((m (apply orig-point-marker args)))
+                                  (setq captured m)
+                                  m))))
+                     (vow-async
+                       (save-excursion
+                         (goto-char (point-max))
+                         (vow-await gate)
+                         (insert "!"))
+                       (list (point)
+                             (buffer-substring (point) (+ (point) 3))
+                             (buffer-string))))))
+          (save-excursion
+            (goto-char (point-min))
+            (insert "PREFIX-"))
+          (funcall open t)
+          (append (vow-wait vow 5)
+                  (list (and (markerp captured)
+                             (null (marker-buffer captured))))))))))
 
 (cort-deftest vow/environment
   '((:equal (vow-tests--buffers)
@@ -751,9 +866,11 @@
               " vow-tests-b" (caller " vow-tests-b") " vow-tests-a"))
     (:eq (vow-tests--killed-buffer) 'vow-buffer-killed)
     (:equal (vow-tests--quit) '(rejected (quit) rejected (quit) 2))
-    (:equal (vow-tests--compiled-file) '(t t 42))
+    (:equal (vow-tests--compiled-file) '(t t (31 2 t "abcZ") (custom)))
     (:equal (vow-tests--recover-killed-buffer nil) '(still-killed "unrelated" nil))
-    (:equal (vow-tests--recover-killed-buffer t) '(t "unrelated" nil))))
+    (:equal (vow-tests--recover-killed-buffer t) '(t "unrelated" nil))
+    (:equal (vow-tests--save-excursion-marker)
+            '(11 "def" "PREFIX-abcdef!" t))))
 
 
 ;;; Recent ECMAScript additions
@@ -977,6 +1094,50 @@
                        b))))
             (buffer-live-p buf2)))))
 
+(iter-defun vow-tests--closable-numbers (log fail-item)
+  (unwind-protect
+      (progn
+        (push 'step-1 (car log))
+        (iter-yield (vow-resolved 1))
+        (push 'step-2 (car log))
+        (iter-yield (if fail-item (vow-rejected 'iter-item-failed) (vow-resolved 2)))
+        (push 'unreachable (car log)))
+    (push 'iter-closed (car log))))
+
+(defun vow-tests--from-async-iter-close ()
+  (vow-tests--quietly
+    (let ((log1 (list nil))
+          (log2 (list nil)))
+      (list (vow-tests--outcome
+             (vow-from-async (vow-tests--closable-numbers log1 t)))
+            (nreverse (car log1))
+            (vow-tests--outcome
+             (vow-from-async (vow-tests--closable-numbers log2 nil)
+                             (lambda (x)
+                               (if (= x 2)
+                                   (vow-rejected 'mapper-failed)
+                                 x))))
+            (nreverse (car log2))))))
+
+(defun vow-tests--using-partial-init-failure ()
+  (vow-tests--quietly
+    (let ((log (list nil)))
+      (list (vow-tests--outcome
+             (vow-async
+               (vow-using ((_r1 (vow-tests--resource-new 'first log))
+                           (_r2 (vow-tests--resource-new 'second log))
+                           (_r3 (error "Third init failed"))
+                           (_r4 (progn (push 'fourth (car log)) nil)))
+                 (push 'body (car log)))))
+            (nreverse (car log))))))
+
+(defun vow-tests--keyed-empty-and-nil ()
+  (vow-tests--quietly
+    (list (vow-tests--outcome (vow-all-keyed `((a . nil) (b . ,(vow-resolved nil)))))
+          (vow-tests--outcome (vow-all-settled-keyed nil))
+          (vow-tests--outcome
+           (vow-all-settled-keyed `((a . nil) (b . ,(vow-rejected nil))))))))
+
 (cort-deftest vow/recent
   '((:equal (vow-tests--try)
             '((fulfilled 3) (fulfilled adopted) (rejected (error "Boom"))
@@ -1012,7 +1173,17 @@
     (:equal (vow-tests--stack-constructor-and-validation)
             '(nil wrong-number-of-arguments wrong-type-argument wrong-type-argument ok))
     (:equal (vow-tests--using-validation)
-            '(macro-error macro-error wrong-type-argument nil (error "Bad disposer") nil))))
+            '(macro-error macro-error wrong-type-argument nil (error "Bad disposer") nil))
+    (:equal (vow-tests--from-async-iter-close)
+            '((rejected iter-item-failed) (step-1 step-2 iter-closed)
+              (rejected mapper-failed) (step-1 step-2 iter-closed)))
+    (:equal (vow-tests--using-partial-init-failure)
+            '((rejected (error "Third init failed")) (second first)))
+    (:equal (vow-tests--keyed-empty-and-nil)
+            '((fulfilled ((a . nil) (b . nil)))
+              (fulfilled nil)
+              (fulfilled ((a :status fulfilled :value nil)
+                          (b :status rejected :reason nil)))))))
 
 
 ;;; Cancellation
@@ -1158,6 +1329,23 @@
     (prog1 (list (vow-tests--outcome delay) (vow-token--callbacks token))
       (vow-token-cancel token))))
 
+(defun vow-tests--token-any-many-dispose ()
+  (let ((source (vow-token-create)))
+    (dotimes (_ 1000)
+      (let ((combined (vow-token-any (list source (vow-token-create)))))
+        (vow-dispose combined)))
+    (list (vow-token-cancelled source)
+          (vow-token--callbacks source))))
+
+(defun vow-tests--await-cancelled-caught ()
+  (let ((token (vow-token-create)))
+    (let ((vow (vow-async
+                 (condition-case err
+                     (vow-await (vow-delay 30 'never token))
+                   (vow-cancelled (list 'caught err))))))
+      (vow-token-cancel token '(vow-cancelled aborted))
+      (vow-wait vow 5))))
+
 (cort-deftest vow/cancellation
   '((:equal (vow-tests--token)
             '((t nil nil) t (vow-cancelled stopped) ((vow-cancelled stopped) first late) t))
@@ -1172,7 +1360,9 @@
     (:equal (vow-tests--delay-cancel) '((rejected (vow-cancelled)) t (rejected (vow-cancelled)) 1))
     (:equal (vow-tests--delay-complete) '((fulfilled value) nil))
     (:equal (vow-tests--token-remove-during-cancel) '((cb1) nil))
-    (:equal (vow-tests--token-timeout-callback-error) '((newer older) 1 vow))))
+    (:equal (vow-tests--token-timeout-callback-error) '((newer older) 1 vow))
+    (:equal (vow-tests--token-any-many-dispose) '(nil nil))
+    (:equal (vow-tests--await-cancelled-caught) '(caught (vow-cancelled aborted)))))
 
 
 ;;; Processes
@@ -1346,6 +1536,78 @@
             (vow-tests--outcome (vow-process-run '(123)))
             (= before (length (buffer-list)))))))
 
+(defun vow-tests--process-run-signal-and-large-io ()
+  (vow-tests--quietly
+    (let* ((before (length (buffer-list)))
+           (payload (concat (make-string 100000 ?a) "雪\n"))
+           (echoed (vow-wait (vow-process-run '("cat") :input payload) 10))
+           (killed (vow-tests--outcome (vow-process "sh" "-c" "kill -9 $$"))))
+      (list (equal echoed payload)
+            (pcase killed
+              (`(rejected (vow-process-failed ,_ ,status ,code ,_))
+               (list status code)))
+            (= before (length (buffer-list)))))))
+
+(defun vow-tests--process-run-file-handler ()
+  (vow-tests--quietly
+    (let* ((dir (file-name-as-directory (make-temp-file "vow-fh" t)))
+           (before (length (buffer-list)))
+           (called 0)
+           (handler (lambda (operation &rest args)
+                      (let ((file-name-handler-alist nil))
+                        (if (eq operation 'make-process)
+                            (progn
+                              (setq called (1+ called))
+                              (apply #'make-process args))
+                          (let ((inhibit-file-name-handlers
+                                 (cons handler
+                                       (and (eq inhibit-file-name-operation operation)
+                                            inhibit-file-name-handlers)))
+                                (inhibit-file-name-operation operation))
+                            (apply operation args)))))))
+      (unwind-protect
+          (let ((default-directory dir)
+                (file-name-handler-alist
+                 (cons (cons (concat "\\`" (regexp-quote dir)) handler)
+                       file-name-handler-alist)))
+            (list (vow-wait
+                   (vow-process-run '("sh" "-c" "printf out; printf err >&2")
+                                    :file-handler t)
+                   5)
+                  (vow-tests--outcome
+                   (vow-process-run '("sh" "-c" "printf out; printf fh-err >&2; exit 4")
+                                    :file-handler t))
+                  called
+                  (= before (length (buffer-list)))))
+        (delete-directory dir t)))))
+
+(defun vow-tests--process-run-send-quit ()
+  (vow-tests--quietly
+    (let (process stderr stdout error-buffer caught)
+      (unwind-protect
+          (progn
+            (cl-letf (((symbol-function 'process-send-string)
+                       (lambda (&rest _) (signal 'quit nil))))
+              (condition-case err
+                  (vow-process-run
+                   '("sleep" "30") :input "abc"
+                   :make-process
+                   (lambda (&rest args)
+                     (setq process (apply #'make-process args)
+                           stdout (process-buffer process)
+                           stderr (plist-get args :stderr)
+                           error-buffer (process-buffer stderr))
+                     process))
+                (quit (setq caught (car err)))))
+            (vow--drain)
+            (list caught
+                  (and process (not (process-live-p process)))
+                  (and stderr (not (process-live-p stderr)))
+                  (buffer-live-p stdout)
+                  (buffer-live-p error-buffer)))
+        (when (process-live-p process)
+          (delete-process process))))))
+
 (cort-deftest vow/process-run
   '((:equal (vow-tests--process-run-input) '((fulfilled "雪\n") (fulfilled "")))
     (:equal (vow-tests--process-run-no-eof) '(fulfilled "雪"))
@@ -1372,7 +1634,17 @@
     (:equal (vow-tests--process-run-invalid-command)
             '((rejected (wrong-type-argument (cons string list) nil))
               (rejected (wrong-type-argument (cons string list) (123)))
-              t))))
+              t))
+    (:equal (vow-tests--process-run-signal-and-large-io)
+            '(t (signal 9) t))
+    (:equal (vow-tests--process-run-file-handler)
+            '("out"
+              (rejected (vow-process-failed
+                         ("sh" "-c" "printf out; printf fh-err >&2; exit 4")
+                         exit 4 "fh-err"))
+              2 t))
+    (:equal (vow-tests--process-run-send-quit)
+            '(quit t t nil nil))))
 
 
 ;;; Child Emacs
@@ -1482,6 +1754,14 @@
     (* x 10)))
 (defun vow-tests--edebugged-block ()
   (vow-async (+ 1 (vow-await (vow-delay 0.01 2)))))
+(defun vow-tests--edebugged-lambda-using (base)
+  (let ((fn (vow-lambda (delta)
+              (vow-using ((buf (generate-new-buffer \" vow-tests-edebug\")))
+                (with-current-buffer buf
+                  (insert (number-to-string
+                           (vow-await (vow-delay 0.01 (+ base delta)))))
+                  (buffer-string))))))
+    (funcall fn 3)))
 "
   "Source of the functions instrumented in the Edebug tests.")
 
@@ -1492,21 +1772,54 @@
     (insert vow-tests--edebug-source)
     (let ((edebug-all-defs t)
           (edebug-initial-mode 'Go-nonstop)
-          (inhibit-message t))
-      (goto-char (point-min))
-      (eval-defun nil)
-      (forward-sexp 2)
-      (backward-sexp)
-      (eval-defun nil)
-      (let ((result (vow-wait (vow-tests--edebugged 4) 5))
-            (block (vow-wait (vow-tests--edebugged-block) 5))
-            (counts (get 'vow-tests--edebugged 'edebug-freq-count)))
-        (list result block
-              (and (get 'vow-tests--edebugged 'edebug) t)
-              ;; The last form, evaluated after both awaits, ran once.
-              (aref counts (1- (length counts))))))))
+          (inhibit-message t)
+          (orig-enter (symbol-function 'vow--edebug-enter))
+          names)
+      (cl-letf (((symbol-function 'vow--edebug-enter)
+                 (lambda (name args)
+                   (push name names)
+                   (funcall orig-enter name args))))
+        (goto-char (point-min))
+        (dotimes (_ 3)
+          (forward-sexp 1)
+          (eval-defun nil))
+        (let* ((result (vow-wait (vow-tests--edebugged 4) 5))
+               (block (vow-wait (vow-tests--edebugged-block) 5))
+               (lambda-using (vow-wait (vow-tests--edebugged-lambda-using 7) 5))
+               (ordered-names (nreverse names))
+               (tail-counts
+                (mapcar (lambda (sym)
+                          (let ((counts (get sym 'edebug-freq-count)))
+                            (and (> (length counts) 0)
+                                 (aref counts (1- (length counts))))))
+                        ordered-names)))
+          (list result block lambda-using
+                (and (get 'vow-tests--edebugged 'edebug) t)
+                ;; Each instrumented async form ran through its final expression once.
+                tail-counts
+                (null (get-buffer " vow-tests-edebug"))))))))
+
+(defun vow-tests--edebug-mode-carryover ()
+  (let ((edebug-execution-mode 'step)
+        (edebug-next-execution-mode 'initial)
+        (seen nil)
+        (enter (vow--edebug-enter 'vow-tests--fake (lambda () '(1)))))
+    (cl-letf (((symbol-function 'edebug-enter)
+               (lambda (name args body)
+                 (push (list name args edebug-next-execution-mode) seen)
+                 (funcall body))))
+      (funcall enter (lambda () (setq edebug-execution-mode 'continue) 'step-1))
+      (setq edebug-next-execution-mode 'overwritten)
+      (funcall enter (lambda () (setq edebug-execution-mode 'Go-nonstop) 'step-2))
+      (setq edebug-next-execution-mode 'overwritten)
+      (funcall enter (lambda () 'step-3))
+      (nreverse seen))))
 
 (cort-deftest vow/edebug
-  '((:equal (vow-tests--edebug) '(50 3 t 1))))
+  '((:equal (vow-tests--edebug) '(50 3 "10" t (1 1 1) t))
+    (:equal (vow-tests--edebug-mode-carryover)
+            '((vow-tests--fake (1) initial)
+              (vow-tests--fake (1) continue)
+              (vow-tests--fake (1) Go-nonstop)))))
 
 ;;; vow-tests.el ends here
