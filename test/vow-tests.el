@@ -562,6 +562,12 @@
              (arith-error
               (vow-await (vow-resolved 'ignored))
               nil)))
+         1)
+        (vow-wait
+         (vow-async
+           (condition-case nil
+               (vow-await (vow-rejected '(arith-error)))
+             (arith-error nil)))
          1)))
 
 (defun vow-tests--condition-case-success ()
@@ -686,7 +692,7 @@
                    "`vow-using' can only be used inside `vow-async', `vow-lambda' or `vow-defun'")
                   'expanded
                   'expanded))
-    (:equal (vow-tests--condition-case-nil) '(42 nil))
+    (:equal (vow-tests--condition-case-nil) '(42 nil nil))
     (:equal (vow-tests--condition-case-success) '(11 15 (caught arith-error) ok))
     (:equal (vow-tests--walker-special-names) '(1 1 5 15 yes))
     (:equal (vow-tests--compiled) '(t 42))
