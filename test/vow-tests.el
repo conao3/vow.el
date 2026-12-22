@@ -495,7 +495,93 @@
               (error (cadr err))))
           '((vow-async (mapcar (lambda (x) (vow-await x)) '(1)))
             (vow-async (unwind-protect nil (vow-await 1)))
-            (vow-async (vow-await 1) (lambda () 'no-await)))))
+            (vow-async (unwind-protect nil (mapcar (lambda (x) (vow-await x)) '(1))))
+            (vow-async (save-restriction (vow-await 1)))
+            (vow-await 1)
+            (vow-using ((x 1)) x)
+            (vow-async (vow-await 1) (lambda () 'no-await))
+            (vow-async (save-restriction (+ 1 2)) (vow-await 1)))))
+
+(defun vow-tests--condition-case-nil ()
+  (list (vow-wait
+         (vow-async
+           (condition-case nil
+               (vow-await (vow-rejected '(arith-error)))
+             (arith-error
+              (save-excursion
+                (vow-await (vow-resolved 42))))))
+         1)
+        (vow-wait
+         (vow-async
+           (condition-case nil
+               (vow-await (vow-rejected '(arith-error)))
+             (arith-error
+              (vow-await (vow-resolved 'ignored))
+              nil)))
+         1)))
+
+(defun vow-tests--condition-case-success ()
+  (list (vow-wait
+         (vow-async
+           (condition-case err
+               (vow-await (vow-resolved 10))
+             (error err)
+             (:success (1+ err))))
+         1)
+        (vow-wait
+         (vow-async
+           (condition-case err
+               (vow-await (vow-resolved 10))
+             (error err)
+             (:success (+ err (vow-await (vow-delay 0 5))))))
+         1)
+        (vow-wait
+         (vow-async
+           (condition-case err
+               (vow-await (vow-rejected '(arith-error)))
+             (arith-error (list 'caught (car err)))
+             (:success 'unexpected)))
+         1)
+        (vow-wait
+         (vow-async
+           (condition-case nil
+               (vow-await (vow-resolved 10))
+             (error 'err)
+             (:success (vow-await (vow-resolved 'ok)))))
+         1)))
+
+(defun vow-tests--walker-special-names ()
+  (let (save-current-buffer)
+    (list (vow-wait
+           (vow-async
+             (let ((save-excursion (vow-await 1)))
+               save-excursion))
+           1)
+          (vow-wait
+           (vow-async
+             (save-excursion
+               (let ((quote (vow-await 1)))
+                 quote)))
+           1)
+          (vow-wait
+           (vow-async
+             (let* ((unwind-protect (vow-await 2))
+                    (iter-yield (+ unwind-protect 3)))
+               (setq save-current-buffer (vow-await iter-yield))
+               save-current-buffer))
+           1)
+          (vow-wait
+           (vow-async
+             (cl-locally
+               (declare (speed 1))
+               (+ 10 (vow-await 5))))
+           1)
+          (vow-wait
+           (vow-async
+             (cond
+              ((save-excursion (vow-await nil)) 'no)
+              ((save-excursion (vow-await t)) 'yes)))
+           1))))
 
 (defun vow-tests--compiled ()
   (let ((fn (byte-compile
@@ -532,10 +618,22 @@
               (:status fulfilled :value (iter-end-of-sequence sentinel))))
     (:equal (vow-tests--misplaced-await)
             (list (format-message
-                   "`vow-await' cannot be used inside a nested lambda")
+                   "`vow-await' cannot be used inside a nested lambda; use `dolist' or `while'")
                   (format-message
-                   "`vow-await' cannot be used in a cleanup form of `unwind-protect'")
+                   "`vow-await' cannot be used in a cleanup form of `unwind-protect'; use `vow-using'")
+                  (format-message
+                   "`vow-await' cannot be used inside a nested lambda; use `dolist' or `while'")
+                  (format-message
+                   "`vow-await' cannot be used inside `save-restriction'; narrow before or after awaiting")
+                  (format-message
+                   "`vow-await' can only be used inside `vow-async', `vow-lambda' or `vow-defun'")
+                  (format-message
+                   "`vow-using' can only be used inside `vow-async', `vow-lambda' or `vow-defun'")
+                  'expanded
                   'expanded))
+    (:equal (vow-tests--condition-case-nil) '(42 nil))
+    (:equal (vow-tests--condition-case-success) '(11 15 (caught arith-error) ok))
+    (:equal (vow-tests--walker-special-names) '(1 1 5 15 yes))
     (:equal (vow-tests--compiled) '(t 42))
     (:equal (vow-tests--nested-async) 7)
     (:equal (documentation 'vow-tests--add) "Add A and B after awaiting them.")

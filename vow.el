@@ -869,58 +869,186 @@ marker so a user-signaled `iter-end-of-sequence' can be rejected."
     vow))
 
 (eval-and-compile
+  (defun vow--yield-p-forms (forms)
+    "Return non-nil if any expression in list FORMS calls `iter-yield'."
+    (let ((found nil))
+      (while (and (consp forms) (not found))
+        (setq found (vow--yield-p (car forms))
+              forms (cdr forms)))
+      found))
+
   (defun vow--yield-p (form)
     "Return non-nil if the macroexpanded FORM calls `iter-yield'."
     (pcase form
-      (`(quote . ,_) nil)
       (`(iter-yield . ,_) t)
-      ((pred consp)
+      (`(quote . ,_) nil)
+      (`(function . ,_) nil)
+      (`(,(or 'let 'let*) ,bindings . ,body)
+       (or (let ((rest bindings)
+                 (found nil))
+             (while (and (consp rest) (not found))
+               (let ((binding (car rest)))
+                 (when (and (consp binding) (consp (cdr binding)))
+                   (setq found (vow--yield-p (cadr binding)))))
+               (setq rest (cdr rest)))
+             found)
+           (vow--yield-p-forms body)))
+      (`(setq . ,pairs)
        (let ((found nil))
-         (while (and (consp form) (not found))
-           (setq found (vow--yield-p (car form)))
-           (setq form (cdr form)))
-         found)))))
+         (while (and (consp pairs) (not found))
+           (setq pairs (cdr pairs))
+           (when (consp pairs)
+             (setq found (vow--yield-p (car pairs))
+                   pairs (cdr pairs))))
+         found))
+      (`(cond . ,clauses)
+       (let ((found nil))
+         (while (and (consp clauses) (not found))
+           (setq found (vow--yield-p-forms (car clauses))
+                 clauses (cdr clauses)))
+         found))
+      (`(condition-case ,_var ,bodyform . ,handlers)
+       (or (vow--yield-p bodyform)
+           (let ((found nil))
+             (while (and (consp handlers) (not found))
+               (setq found (vow--yield-p-forms (cdr-safe (car handlers)))
+                     handlers (cdr handlers)))
+             found)))
+      (`(,(or 'defvar 'defconst) ,_sym . ,rest)
+       (and (consp rest) (vow--yield-p (car rest))))
+      (`(,head . ,args)
+       (or (and (consp head) (vow--yield-p head))
+           (vow--yield-p-forms args))))))
 
 (eval-and-compile
+  (defun vow--rewrite-forms (forms)
+    "Rewrite each expression in list FORMS with `vow--rewrite'."
+    (let ((result nil))
+      (while (consp forms)
+        (push (vow--rewrite (car forms)) result)
+        (setq forms (cdr forms)))
+      (nconc (nreverse result) forms)))
+
   (defun vow--rewrite (form)
     "Return the macroexpanded FORM rewritten for generator.el.
-`save-current-buffer' and `save-excursion' around `vow-await' become
-`unwind-protect' forms that restore the buffer and point, because
-generator.el cannot yield inside them.  Signal an error when
-`vow-await' is inside a nested lambda or a cleanup form of
-`unwind-protect'."
+`save-current-buffer', `save-excursion', `cl-locally' and
+`condition-case' (`nil' variable or `:success' handler) around
+`vow-await' are rewritten into forms that generator.el supports.
+Signal an error when `vow-await' is inside `save-restriction', a
+nested lambda, or a cleanup form of `unwind-protect'."
     (pcase form
       (`(quote . ,_) form)
-      (`(function (lambda . ,body))
-       (when (vow--yield-p body)
-         (error "`vow-await' cannot be used inside a nested lambda"))
+      (`(function (lambda ,_args . ,body))
+       (when (vow--yield-p-forms body)
+         (error "`vow-await' cannot be used inside a nested lambda; use `dolist' or `while'"))
        form)
-      (`(unwind-protect ,bodyform . ,unwindforms)
-       (when (vow--yield-p unwindforms)
-         (error "`vow-await' cannot be used in a cleanup form of `unwind-protect'"))
-       `(unwind-protect ,(vow--rewrite bodyform) ,@unwindforms))
-      ((and `(save-current-buffer . ,body) (guard (vow--yield-p body)))
-       (let ((buffer (make-symbol "buffer")))
-         `(let ((,buffer (current-buffer)))
-            (unwind-protect
-                (progn ,@(mapcar #'vow--rewrite body))
-              (when (buffer-live-p ,buffer)
-                (set-buffer ,buffer))))))
-      ((and `(save-excursion . ,body) (guard (vow--yield-p body)))
-       (let ((marker (make-symbol "marker")))
-         `(let ((,marker (point-marker)))
-            (unwind-protect
-                (progn ,@(mapcar #'vow--rewrite body))
-              (when (buffer-live-p (marker-buffer ,marker))
-                (set-buffer (marker-buffer ,marker))
-                (goto-char ,marker))
-              (set-marker ,marker nil)))))
-      ((pred consp)
+      (`(function . ,_) form)
+      (`(,(and (or 'let 'let*) op) ,bindings . ,body)
+       `(,op ,(mapcar (lambda (binding)
+                        (if (and (consp binding) (consp (cdr binding)))
+                            `(,(car binding) ,(vow--rewrite (cadr binding))
+                              ,@(cddr binding))
+                          binding))
+                      bindings)
+             ,@(vow--rewrite-forms body)))
+      (`(setq . ,pairs)
        (let ((result nil))
-         (while (consp form)
-           (push (vow--rewrite (car form)) result)
-           (setq form (cdr form)))
-         (nconc (nreverse result) form)))
+         (while (consp pairs)
+           (push (car pairs) result)
+           (setq pairs (cdr pairs))
+           (when (consp pairs)
+             (push (vow--rewrite (car pairs)) result)
+             (setq pairs (cdr pairs))))
+         `(setq ,@(nconc (nreverse result) pairs))))
+      (`(cond . ,clauses)
+       `(cond ,@(mapcar #'vow--rewrite-forms clauses)))
+      (`(condition-case ,var ,bodyform . ,handlers)
+       (let ((success (assq :success handlers))
+             (handler-yields
+              (seq-some (lambda (handler)
+                          (vow--yield-p-forms (cdr-safe handler)))
+                        handlers)))
+         (if (and success (or (vow--yield-p bodyform) handler-yields))
+             (let ((err-var (or var (make-symbol "_err")))
+                   (succeeded (make-symbol "succeeded"))
+                   (result (make-symbol "result"))
+                   (error-handlers
+                    (seq-remove (lambda (handler)
+                                  (eq (car-safe handler) :success))
+                                handlers)))
+               `(let ((,succeeded nil)
+                      (,result nil))
+                  (setq ,result
+                        (condition-case ,err-var
+                            (prog1 ,(vow--rewrite bodyform)
+                              (setq ,succeeded t))
+                          ,@(mapcar (lambda (handler)
+                                      `(,(car handler)
+                                        ,@(vow--rewrite-forms (cdr handler))))
+                                    error-handlers)))
+                  (if ,succeeded
+                      ,(if var
+                           `(let ((,var ,result))
+                              ,@(vow--rewrite-forms (cdr success)))
+                         `(progn ,@(vow--rewrite-forms (cdr success))))
+                    ,result)))
+           `(condition-case ,(if (and (null var) handler-yields)
+                                 (make-symbol "_err")
+                               var)
+                ,(vow--rewrite bodyform)
+              ,@(mapcar (lambda (handler)
+                          `(,(car handler)
+                            ,@(vow--rewrite-forms (cdr handler))))
+                        handlers)))))
+      (`(unwind-protect ,bodyform . ,unwindforms)
+       (when (vow--yield-p-forms unwindforms)
+         (error "`vow-await' cannot be used in a cleanup form of `unwind-protect'; use `vow-using'"))
+       `(unwind-protect ,(vow--rewrite bodyform)
+          ,@(vow--rewrite-forms unwindforms)))
+      (`(save-current-buffer . ,body)
+       (if (vow--yield-p-forms body)
+           (let ((buffer (make-symbol "buffer")))
+             `(let ((,buffer (current-buffer)))
+                (unwind-protect
+                    (progn ,@(vow--rewrite-forms body))
+                  (when (buffer-live-p ,buffer)
+                    (set-buffer ,buffer)))))
+         `(save-current-buffer ,@(vow--rewrite-forms body))))
+      (`(save-excursion . ,body)
+       (if (vow--yield-p-forms body)
+           (let ((marker (make-symbol "marker")))
+             `(let ((,marker (point-marker)))
+                (unwind-protect
+                    (progn ,@(vow--rewrite-forms body))
+                  (when (buffer-live-p (marker-buffer ,marker))
+                    (set-buffer (marker-buffer ,marker))
+                    (goto-char ,marker))
+                  (set-marker ,marker nil))))
+         `(save-excursion ,@(vow--rewrite-forms body))))
+      (`(save-restriction . ,body)
+       (when (vow--yield-p-forms body)
+         (error "`vow-await' cannot be used inside `save-restriction'; narrow before or after awaiting"))
+       `(save-restriction ,@(vow--rewrite-forms body)))
+      (`(cl-locally . ,body)
+       (if (vow--yield-p-forms body)
+           (let ((rest (if (eq (car-safe (car-safe body)) 'declare)
+                           (cdr body)
+                         body)))
+             `(progn ,@(vow--rewrite-forms rest)))
+         `(cl-locally ,@(vow--rewrite-forms body))))
+      (`(,(and (or 'defvar 'defconst) op) ,sym . ,rest)
+       (if (not (consp rest))
+           form
+         (when (vow--yield-p (car rest))
+           (error "`vow-await' cannot be used inside `%s'; compute the value before defining" op))
+         `(,op ,sym ,(vow--rewrite (car rest)) ,@(cdr rest))))
+      (`(interactive . ,args)
+       (when (vow--yield-p-forms args)
+         (error "`vow-await' cannot be used inside `interactive'"))
+       `(interactive ,@(vow--rewrite-forms args)))
+      (`(,head . ,args)
+       `(,(if (consp head) (vow--rewrite head) head)
+         ,@(vow--rewrite-forms args)))
       (_ form))))
 
 (defvar edebug-execution-mode)
@@ -961,18 +1089,22 @@ When Edebug has instrumented BODY, run each step through
            (iter-lambda ()
              (cons ,completion
                    ,(vow--rewrite
-                     (macroexpand-all (macroexp-progn body)
-                                      macroexpand-all-environment)))))
+                     (macroexpand-all
+                      (macroexp-progn body)
+                      (cons (cons 'vow--in-async #'ignore)
+                            macroexpand-all-environment))))))
           ,enter ,completion)))))
 
 (defmacro vow-await (form)
   "Wait for the vow FORM returns and return its value.
 When the vow is rejected, signal its reason.  FORM may also return
 a non-vow value, which is returned after the current job.  Use this
-inside `vow-defun', `vow-lambda' or `vow-async', but not inside a
-nested lambda or a cleanup form of `unwind-protect'.  The current
-buffer is kept across the wait."
+inside `vow-defun', `vow-lambda' or `vow-async', but not inside
+`save-restriction', a nested lambda or a cleanup form of
+`unwind-protect'.  The current buffer is kept across the wait."
   (declare (debug (form)))
+  (unless (assq 'vow--in-async macroexpand-all-environment)
+    (error "`vow-await' can only be used inside `vow-async', `vow-lambda' or `vow-defun'"))
   `(funcall (iter-yield ,form)))
 
 (defmacro vow-async (&rest body)
@@ -1165,6 +1297,8 @@ replaces the error of BODY, which is kept in `vow-suppressed'.  Use
 this inside async code; it is `await using' of ECMAScript 2027."
   (declare (indent 1)
            (debug ((&rest (symbolp form &optional form)) body)))
+  (unless (assq 'vow--in-async macroexpand-all-environment)
+    (error "`vow-using' can only be used inside `vow-async', `vow-lambda' or `vow-defun'"))
   (let ((stack (make-symbol "stack"))
         (value (make-symbol "value"))
         (failure (make-symbol "failure"))
