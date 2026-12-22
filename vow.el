@@ -367,15 +367,14 @@ registered function with no arguments, newest first.  If any of
 them signal an error or quit, signal the first such condition
 after calling all of them."
   (when (and token (not (vow-token-cancelled token)))
-    (let ((callbacks (vow-token--callbacks token))
-          failure)
+    (let (failure)
       (setf (vow-token-cancelled token) t
-            (vow-token-reason token) (or reason (list 'vow-cancelled))
-            (vow-token--callbacks token) nil)
-      (dolist (callback callbacks)
-        (condition-case err
-            (funcall callback)
-          ((error quit) (unless failure (setq failure err)))))
+            (vow-token-reason token) (or reason (list 'vow-cancelled)))
+      (while (vow-token--callbacks token)
+        (let ((callback (pop (vow-token--callbacks token))))
+          (condition-case err
+              (funcall callback)
+            ((error quit) (unless failure (setq failure err))))))
       (when failure
         (signal (car failure) (cdr failure))))))
 
@@ -429,12 +428,25 @@ not cancel any of them."
             (vow-token-add token callback))))))
     combined))
 
+(defun vow--cancel-on-timeout (token reason)
+  "Cancel TOKEN with REASON from a timer, reporting callback errors."
+  (condition-case err
+      (vow-token-cancel token reason)
+    (error
+     (display-warning
+      'vow
+      (format "Error in timeout cancellation: %s"
+              (error-message-string err))
+      :error))))
+
 (defun vow-token-timeout (seconds &optional reason)
   "Return a token that is cancelled after SECONDS.
 REASON defaults to (vow-timeout SECONDS).  Cancelling or disposing
-the token before then removes its timer."
+the token before then removes its timer.  An error signaled by a
+cancellation callback when the timer fires is reported with
+`display-warning'."
   (let* ((token (vow-token-create))
-         (timer (run-at-time seconds nil #'vow-token-cancel token
+         (timer (run-at-time seconds nil #'vow--cancel-on-timeout token
                              (or reason (list 'vow-timeout seconds)))))
     (vow-token-add token (lambda () (cancel-timer timer)))
     token))
@@ -499,7 +511,7 @@ rejected, the returned vow is rejected with that reason instead."
 ;;; Combinators
 
 (defun vow-all (vows)
-  "Return a vow fulfilled with the list of values of VOWS.
+  "Return a vow fulfilled with the list of values of sequence VOWS.
 It is rejected with the reason of the first vow in VOWS that is
 rejected.  VOWS may contain non-vow values."
   (vow-new
@@ -522,9 +534,10 @@ rejected.  VOWS may contain non-vow values."
           vows))))))
 
 (defun vow-all-settled (vows)
-  "Return a vow fulfilled with the outcomes of VOWS once all settle.
+  "Return a vow fulfilled with the outcomes of sequence VOWS once all settle.
 Each outcome is a plist (:status fulfilled :value VALUE) or
-\(:status rejected :reason REASON), in the order of VOWS."
+\(:status rejected :reason REASON), in the order of VOWS.
+VOWS may contain non-vow values."
   (vow-all
    (mapcar (lambda (vow)
              (vow-then vow
@@ -533,10 +546,11 @@ Each outcome is a plist (:status fulfilled :value VALUE) or
            vows)))
 
 (defun vow-race (vows)
-  "Return a vow that settles like the first of VOWS to settle."
+  "Return a vow that settles like the first element of sequence VOWS to settle.
+VOWS may contain non-vow values."
   (vow-new
    (lambda (resolve reject)
-     (dolist (vow vows)
+     (seq-doseq (vow vows)
        (vow--subscribe (vow-resolved vow)
                        (lambda (state value)
                          (if (eq state 'fulfilled)
@@ -544,9 +558,10 @@ Each outcome is a plist (:status fulfilled :value VALUE) or
                            (funcall reject value))))))))
 
 (defun vow-any (vows)
-  "Return a vow fulfilled with the value of the first of VOWS fulfilled.
+  "Return a vow fulfilled with the first fulfilled value of sequence VOWS.
 When all of VOWS are rejected, it is rejected with the error object
-\(vow-aggregate REASONS), where REASONS are in the order of VOWS."
+\(vow-aggregate REASONS), where REASONS are in the order of VOWS.
+VOWS may contain non-vow values."
   (vow-new
    (lambda (resolve reject)
      (let* ((vows (mapcar #'vow-resolved vows))
@@ -588,6 +603,9 @@ Dictionary proposal (stage 3)."
 
 ;;; Processes
 
+(defconst vow--process-stderr-grace 0.1
+  "Seconds to wait for standard error EOF after the main process exits.")
+
 (defun vow-process (program &rest args)
   "Run PROGRAM with ARGS and return a vow for its standard output.
 PROGRAM runs asynchronously in `default-directory'.  The vow is
@@ -600,13 +618,13 @@ standard error output."
 (cl-defun vow-process-run (command &key input (eof t) coding decode file-handler
                                    (make-process #'make-process) (stderr t) token)
   "Run COMMAND asynchronously in `default-directory' and capture its output.
-COMMAND is a list of the program and its arguments.  Send the
-string INPUT when non-nil, followed by EOF unless EOF is nil.
+COMMAND is a non-empty list of the program and its arguments.  Send
+the string INPUT when non-nil, followed by EOF unless EOF is nil.
 CODING is a coding system or a pair as in `make-process'.
-Multibyte INPUT uses `utf-8-unix' when CODING is nil.  When
-DECODE is non-nil, decode the captured output with that coding
-system.  A read coding of `no-conversion' captures raw bytes in a
-unibyte string before optional decoding.
+Multibyte INPUT uses `utf-8-unix' when the write coding of CODING
+is nil.  When DECODE is non-nil, decode the captured output with
+that coding system.  A read coding of `no-conversion' captures raw
+bytes in a unibyte string before optional decoding.
 
 FILE-HANDLER enables file name handlers in `make-process'.
 MAKE-PROCESS is the function used to start COMMAND and accepts
@@ -621,17 +639,28 @@ When TOKEN is cancelled, stop the process and reject with the
 token's reason.  An already cancelled TOKEN prevents startup."
   (vow-new
    (lambda (resolve reject)
+     (unless (and (consp command) (stringp (car command)))
+       (signal 'wrong-type-argument (list '(cons string list) command)))
      (if (and token (vow-token-cancelled token))
          (funcall reject (vow--cancellation-reason token))
        (let* ((read-coding (if (consp coding) (car coding) coding))
+              (write-coding (or (if (consp coding) (cdr coding) coding)
+                                (and (multibyte-string-p input) 'utf-8-unix)))
+              (process-coding (if (or (consp coding)
+                                      (not (eq read-coding write-coding)))
+                                  (cons read-coding write-coding)
+                                read-coding))
               (binary (and read-coding
                            (eq (coding-system-base read-coding) 'no-conversion)))
               (stdout (generate-new-buffer " *vow-process*"))
-              error-buffer errors process ready exited done)
+              error-buffer errors stderr-timer process ready exited done)
          (cl-labels
              ((cleanup ()
                 (unless done
                   (setq done t)
+                  (when stderr-timer
+                    (cancel-timer stderr-timer)
+                    (setq stderr-timer nil))
                   (vow-token-remove token #'cancel)
                   (dolist (proc (list (or process (get-buffer-process stdout))
                                       (or errors (and error-buffer
@@ -648,17 +677,27 @@ token's reason.  An already cancelled TOKEN prevents startup."
                 (let ((string (with-current-buffer buffer (buffer-string))))
                   (if decode (decode-coding-string string decode) string)))
               (finish ()
-                (when (and ready exited (not done) (not (process-live-p errors)))
-                  (vow--rejecting reject
-                    (let* ((status (process-status process))
-                           (code (process-exit-status process))
-                           (success (and (eq status 'exit) (zerop code)))
-                           (text (unwind-protect
-                                     (output (if success stdout (or error-buffer stdout)))
-                                   (cleanup))))
-                      (if success
-                          (funcall resolve text)
-                        (funcall reject (list 'vow-process-failed command status code text)))))))
+                (when (and ready exited (not done))
+                  (if (process-live-p errors)
+                      (unless stderr-timer
+                        (setq stderr-timer
+                              (run-at-time
+                               vow--process-stderr-grace nil
+                               (lambda ()
+                                 (setq stderr-timer nil)
+                                 (when (and (not done) (process-live-p errors))
+                                   (delete-process errors))
+                                 (finish)))))
+                    (vow--rejecting reject
+                      (let* ((status (process-status process))
+                             (code (process-exit-status process))
+                             (success (and (eq status 'exit) (zerop code)))
+                             (text (unwind-protect
+                                       (output (if success stdout (or error-buffer stdout)))
+                                     (cleanup))))
+                        (if success
+                            (funcall resolve text)
+                          (funcall reject (list 'vow-process-failed command status code text))))))))
               (sentinel (_proc _event)
                 (finish))
               (main-sentinel (proc _event)
@@ -676,20 +715,19 @@ token's reason.  An already cancelled TOKEN prevents startup."
                    (unless (and file-handler
                                 (find-file-name-handler default-directory 'make-process))
                      (setq errors (make-pipe-process :name (concat (car command) " stderr")
-                                                     :buffer error-buffer :coding coding
+                                                     :buffer error-buffer
+                                                     :coding process-coding
                                                      :sentinel #'sentinel))))
                  (let ((coding-system-for-read
-                        (or (and error-buffer (not errors) read-coding)
-                            coding-system-for-read))
-                       (coding-system-for-write
-                        (if (and (not coding) (multibyte-string-p input))
-                            'utf-8-unix
-                          coding-system-for-write)))
+                        (if (and error-buffer (not errors))
+                            (or read-coding
+                                (and (not process-coding) coding-system-for-read))
+                          coding-system-for-read)))
                    (setq process
                          (apply make-process :name (car command)
                                 :buffer stdout :stderr (or errors error-buffer)
                                 :command command :connection-type 'pipe
-                                :coding coding :sentinel #'main-sentinel
+                                :coding process-coding :sentinel #'main-sentinel
                                 (when file-handler (list :file-handler file-handler)))))
                  (cl-check-type process process)
                  (when (and error-buffer (not errors))
@@ -725,28 +763,41 @@ so FUNCTION and its value must be printable and readable.  The vow
 is rejected with the error FUNCTION signals in the child, or with
 `vow-child-failed' when the child exits without a result.  ON-MESSAGE,
 when non-nil, is called with each message the child sends with
-`async-send'.  An error in ON-MESSAGE rejects the vow and stops
-further message delivery."
+`async-send'.  An error or quit in ON-MESSAGE rejects the vow and
+stops the child Emacs."
   (require 'async)
   (vow-new
    (lambda (resolve reject)
-     (let (reading-result reply)
+     (let (proc stopping reading-result reply)
+       (setq proc
+             (async-start
+              `(lambda ()
+                 (condition-case-unless-debug err
+                     (list 'vow-child-result 'fulfilled (funcall ',function))
+                   (error (list 'vow-child-result 'rejected err))))
+              (lambda (result)
+                (if reading-result
+                    (setq reply result)
+                  (when (and on-message (async-message-p result))
+                    (vow--rejecting
+                        (lambda (reason)
+                          (setq on-message nil
+                                stopping t)
+                          (let ((buffer (and proc (process-buffer proc))))
+                            (when (process-live-p proc)
+                              (set-process-filter proc nil)
+                              (delete-process proc))
+                            (when (and (buffer-live-p buffer) (not async-debug))
+                              (vow--enqueue
+                               (lambda ()
+                                 (when (buffer-live-p buffer)
+                                   (kill-buffer buffer))))))
+                          (funcall reject reason))
+                      (funcall on-message result)))))))
        (set-process-sentinel
-        (async-start
-         `(lambda ()
-            (condition-case-unless-debug err
-                (list 'vow-child-result 'fulfilled (funcall ',function))
-              (error (list 'vow-child-result 'rejected err))))
-         (lambda (result)
-           (if reading-result
-               (setq reply result)
-             (when (and on-message (async-message-p result))
-               (vow--rejecting (lambda (reason)
-                                 (setq on-message nil)
-                                 (funcall reject reason))
-                 (funcall on-message result))))))
+        proc
         (lambda (process event)
-          (unless (process-live-p process)
+          (unless (or stopping (process-live-p process))
             (let ((buffer (process-buffer process))
                   (status (process-status process))
                   (code (process-exit-status process)))
@@ -1147,10 +1198,13 @@ awaited and collected instead.  An iterator is closed when the vow
 settles.  This is `Array.fromAsync' of ECMAScript 2026; use
 `vow-all' to await the elements concurrently."
   (vow-async
-   (let ((iterator (and (functionp items) items))
-         (rest (and (not (functionp items)) (append items nil)))
-         (result nil)
-         (done nil))
+   (let* ((iterator-p (and (functionp items)
+                           (not (listp items))
+                           (not (symbolp items))))
+          (iterator (and iterator-p items))
+          (rest (and (not iterator-p) (append items nil)))
+          (result nil)
+          (done nil))
      (unwind-protect
          (while (not done)
            (let ((item (cond
@@ -1171,11 +1225,27 @@ settles.  This is `Array.fromAsync' of ECMAScript 2026; use
 
 ;;; Resource management
 
+(defvar vow--probing-dispose nil
+  "Non-nil while probing whether `vow-dispose' applies to a resource.")
+
 (cl-defgeneric vow-dispose (resource)
   "Release RESOURCE, and return a vow or a value to await.
 `vow-using' and `vow-stack-use' call this.  Define a method for your
 own resource types.  Methods are defined for buffers, processes,
 timers, markers, overlays, `vow-token' and `vow-stack'.")
+
+(cl-defmethod vow-dispose :around (_resource)
+  "Return t without disposing when `vow--probing-dispose' is non-nil."
+  (if vow--probing-dispose
+      t
+    (cl-call-next-method)))
+
+(defun vow--disposable-p (resource)
+  "Return non-nil if `vow-dispose' has an applicable method for RESOURCE."
+  (condition-case nil
+      (let ((vow--probing-dispose t))
+        (vow-dispose resource))
+    (cl-no-method nil)))
 
 (cl-defmethod vow-dispose ((buffer buffer))
   "Kill BUFFER when it is live."
@@ -1183,8 +1253,9 @@ timers, markers, overlays, `vow-token' and `vow-stack'.")
     (kill-buffer buffer)))
 
 (cl-defmethod vow-dispose ((process process))
-  "Delete PROCESS."
-  (delete-process process))
+  "Delete PROCESS when it is live."
+  (when (process-live-p process)
+    (delete-process process)))
 
 (cl-defmethod vow-dispose ((timer timer))
   "Cancel TIMER."
@@ -1202,7 +1273,7 @@ timers, markers, overlays, `vow-token' and `vow-stack'.")
   "Cancel TOKEN."
   (vow-token-cancel token))
 
-(cl-defstruct (vow-stack (:constructor vow-stack-new)
+(cl-defstruct (vow-stack (:constructor vow-stack-new ())
                          (:copier nil))
   "A stack of resources disposed together, like `AsyncDisposableStack'."
   (-disposers nil :documentation "Functions that dispose resources, newest first.")
@@ -1216,19 +1287,26 @@ timers, markers, overlays, `vow-token' and `vow-stack'.")
 
 (defun vow-stack-use (stack resource)
   "Register RESOURCE on STACK to be disposed by `vow-dispose'.
-A nil RESOURCE is not registered.  Return RESOURCE."
+A nil RESOURCE is not registered.  Signal `wrong-type-argument' if
+no `vow-dispose' method applies to RESOURCE.  Return RESOURCE."
   (when resource
+    (unless (vow--disposable-p resource)
+      (signal 'wrong-type-argument (list 'vow-dispose resource)))
     (vow--stack-push stack (lambda () (vow-dispose resource))))
   resource)
 
 (defun vow-stack-adopt (stack value function)
   "Register VALUE on STACK to be disposed by calling FUNCTION with it.
 Return VALUE."
+  (unless (functionp function)
+    (signal 'wrong-type-argument (list 'functionp function)))
   (vow--stack-push stack (lambda () (funcall function value)))
   value)
 
 (defun vow-stack-defer (stack function)
   "Register FUNCTION on STACK to be called with no arguments on disposal."
+  (unless (functionp function)
+    (signal 'wrong-type-argument (list 'functionp function)))
   (vow--stack-push stack function)
   nil)
 
@@ -1299,12 +1377,32 @@ this inside async code; it is `await using' of ECMAScript 2027."
            (debug ((&rest (symbolp form &optional form)) body)))
   (unless (assq 'vow--in-async macroexpand-all-environment)
     (error "`vow-using' can only be used inside `vow-async', `vow-lambda' or `vow-defun'"))
+  (unless (proper-list-p bindings)
+    (error "Invalid `vow-using' bindings: %S" bindings))
   (let ((stack (make-symbol "stack"))
         (value (make-symbol "value"))
         (failure (make-symbol "failure"))
         (normal-or-caught (make-symbol "normal-or-caught"))
         (resource (make-symbol "resource"))
-        (err (make-symbol "err")))
+        (adopted (make-symbol "adopted"))
+        (err (make-symbol "err"))
+        (parsed-bindings
+         (mapcar
+          (lambda (binding)
+            (pcase binding
+              (`(,(and (pred symbolp) var
+                       (guard (not (memq var '(nil t))))
+                       (guard (not (keywordp var))))
+                 ,init)
+               (list var :use init))
+              (`(,(and (pred symbolp) var
+                       (guard (not (memq var '(nil t))))
+                       (guard (not (keywordp var))))
+                 ,init ,disposer)
+               (list var :adopt init disposer))
+              (_
+               (error "Invalid `vow-using' binding: %S" binding))))
+          bindings)))
     `(let ((,stack (vow-stack-new))
            (,value nil)
            (,failure nil)
@@ -1314,13 +1412,21 @@ this inside async code; it is `await using' of ECMAScript 2027."
              (condition-case ,err
                  (setq ,value
                        (let* ,(mapcar
-                               (pcase-lambda (`(,var ,init . ,disposer))
-                                 `(,var ,(if disposer
-                                             `(let ((,resource ,init))
-                                                (when ,resource
-                                                  (vow-stack-adopt ,stack ,resource ,(car disposer))))
-                                           `(vow-stack-use ,stack ,init))))
-                               bindings)
+                               (pcase-lambda (`(,var ,kind ,init . ,rest))
+                                 `(,var
+                                   ,(if (eq kind :adopt)
+                                        `(let ((,resource ,init))
+                                           (when ,resource
+                                             (let ((,adopted nil))
+                                               (unwind-protect
+                                                   (prog1 (vow-stack-adopt
+                                                           ,stack ,resource ,(car rest))
+                                                     (setq ,adopted t))
+                                                 (unless ,adopted
+                                                   (when (vow--disposable-p ,resource)
+                                                     (vow-stack-use ,stack ,resource)))))))
+                                      `(vow-stack-use ,stack ,init))))
+                               parsed-bindings)
                          ,@body))
                ((debug error) (setq ,failure (list (vow--reason ,err))))
                (quit (setq ,failure (list ,err))))

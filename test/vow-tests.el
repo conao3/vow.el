@@ -203,7 +203,8 @@
 (defun vow-tests--race ()
   (vow-tests--quietly
     (list (vow-tests--outcome (vow-race (list (vow-delay 0.05 'slow) (vow-delay 0.01 'fast))))
-          (vow-tests--outcome (vow-race (list (vow-delay 0.05 'slow) (vow-rejected 'r)))))))
+          (vow-tests--outcome (vow-race (list (vow-delay 0.05 'slow) (vow-rejected 'r))))
+          (vow-wait (vow-race [1 2]) 1))))
 
 (defun vow-tests--any ()
   (vow-tests--quietly
@@ -219,7 +220,7 @@
     (:equal (vow-tests--all-settled)
             '(fulfilled ((:status fulfilled :value 1)
                          (:status rejected :reason r))))
-    (:equal (vow-tests--race) '((fulfilled fast) (rejected r)))
+    (:equal (vow-tests--race) '((fulfilled fast) (rejected r) 1))
     (:equal (vow-tests--any)
             '((fulfilled ok) (rejected (vow-aggregate (a b)))
               (rejected (vow-aggregate nil))))))
@@ -931,6 +932,51 @@
       (vow-wait (vow-delay 0) 1)
       (list result (nreverse log)))))
 
+(defun vow-tests--from-async-lambda-list ()
+  (vow-wait (vow-from-async '(lambda 1 2)) 1))
+
+(defun vow-tests--stack-constructor-and-validation ()
+  (let ((dead-proc (make-process :name "vow-tests-dead" :command '("true"))))
+    (while (process-live-p dead-proc)
+      (accept-process-output dead-proc 0.05))
+    (list (help-function-arglist 'vow-stack-new)
+          (condition-case err
+              (eval '(vow-stack-new :disposed t) t)
+            (wrong-number-of-arguments (car err)))
+          (condition-case err
+              (vow-stack-use (vow-stack-new) 42)
+            (wrong-type-argument (car err)))
+          (condition-case err
+              (vow-stack-adopt (vow-stack-new) 'x nil)
+            (wrong-type-argument (car err)))
+          (progn (vow-dispose dead-proc) 'ok))))
+
+(defun vow-tests--using-validation ()
+  (vow-tests--quietly
+    (let (buf1 buf2)
+      (list (condition-case nil
+                (progn
+                  (macroexpand-all '(vow-async (vow-using ((x 1 #'ignore 'extra)) x)))
+                  'expanded)
+              (error 'macro-error))
+            (condition-case nil
+                (progn
+                  (macroexpand-all '(vow-async (vow-using ((x)) x)))
+                  'expanded)
+              (error 'macro-error))
+            (car (cadr (vow-tests--outcome
+                        (vow-async
+                          (vow-using ((b (setq buf1 (generate-new-buffer " vow-tests-leak1"))
+                                         nil))
+                            b)))))
+            (buffer-live-p buf1)
+            (cadr (vow-tests--outcome
+                   (vow-async
+                     (vow-using ((b (setq buf2 (generate-new-buffer " vow-tests-leak2"))
+                                    (error "Bad disposer")))
+                       b))))
+            (buffer-live-p buf2)))))
+
 (cort-deftest vow/recent
   '((:equal (vow-tests--try)
             '((fulfilled 3) (fulfilled adopted) (rejected (error "Boom"))
@@ -961,7 +1007,12 @@
             '((rejected nil) (rejected nil)
               (rejected (vow-suppressed (error "Dispose") nil))
               (rejected (vow-suppressed nil (error "Body")))))
-    (:equal (vow-tests--using-throw) '(a (b a)))))
+    (:equal (vow-tests--using-throw) '(a (b a)))
+    (:equal (vow-tests--from-async-lambda-list) '(lambda 1 2))
+    (:equal (vow-tests--stack-constructor-and-validation)
+            '(nil wrong-number-of-arguments wrong-type-argument wrong-type-argument ok))
+    (:equal (vow-tests--using-validation)
+            '(macro-error macro-error wrong-type-argument nil (error "Bad disposer") nil))))
 
 
 ;;; Cancellation
@@ -1041,13 +1092,38 @@
     (cl-letf (((symbol-function 'run-at-time)
                (lambda (time repeat function &rest args)
                  (let ((timer (apply run-at-time time repeat function args)))
-                   (when (eq function #'vow-token-cancel)
+                   (when (equal time 30)
                      (setq scheduled timer))
                    timer))))
       (let ((token (vow-token-timeout 30)))
         (vow-token-cancel token 'early)
         (list (and scheduled (not (memq scheduled timer-list)))
               (vow-token-reason token))))))
+
+(defun vow-tests--token-remove-during-cancel ()
+  (let ((token (vow-token-create))
+        log cb2)
+    (setq cb2 (lambda () (push 'cb2 log)))
+    (vow-token-add token cb2)
+    (vow-token-add token (lambda ()
+                           (push 'cb1 log)
+                           (vow-token-remove token cb2)))
+    (vow-token-cancel token)
+    (list (nreverse log) (vow-token--callbacks token))))
+
+(defun vow-tests--token-timeout-callback-error ()
+  (let ((log nil)
+        (warned nil))
+    (cl-letf (((symbol-function 'display-warning)
+               (lambda (type message &rest _)
+                 (push (list type message) warned))))
+      (let ((token (vow-token-timeout 0)))
+        (vow-token-add token (lambda () (push 'older log)))
+        (vow-token-add token (lambda ()
+                               (push 'newer log)
+                               (error "Timeout callback boom")))
+        (vow-wait (vow-delay 0.02) 1)
+        (list (nreverse log) (length warned) (caar warned))))))
 
 (defun vow-tests--token-using ()
   (let ((token (vow-token-create)))
@@ -1094,7 +1170,9 @@
     (:equal (vow-tests--token-timeout-manual) '(t early))
     (:equal (vow-tests--token-using) '(nil t (vow-cancelled)))
     (:equal (vow-tests--delay-cancel) '((rejected (vow-cancelled)) t (rejected (vow-cancelled)) 1))
-    (:equal (vow-tests--delay-complete) '((fulfilled value) nil))))
+    (:equal (vow-tests--delay-complete) '((fulfilled value) nil))
+    (:equal (vow-tests--token-remove-during-cancel) '((cb1) nil))
+    (:equal (vow-tests--token-timeout-callback-error) '((newer older) 1 vow))))
 
 
 ;;; Processes
@@ -1123,6 +1201,14 @@
               10)
     (= before (length (buffer-list)))))
 
+(defun vow-tests--process-grandchild-stderr ()
+  (let ((before-buffers (length (buffer-list)))
+        (before-timers (length timer-list)))
+    (let ((output (vow-wait (vow-process "sh" "-c" "sleep 5 & echo hi") 2)))
+      (list output
+            (= before-buffers (length (buffer-list)))
+            (= before-timers (length timer-list))))))
+
 (cort-deftest vow/process
   '((:equal (vow-tests--process-output) "out")
     (:equal (vow-tests--process-failure)
@@ -1130,7 +1216,8 @@
                                            exit 2 "bad")))
     (:equal (vow-tests--process-missing) '(file-missing t))
     (:equal (vow-wait (vow-tests--process-await) 10) "a\nb\n")
-    (:equal (vow-tests--process-buffers) t)))
+    (:equal (vow-tests--process-buffers) t)
+    (:equal (vow-tests--process-grandchild-stderr) '("hi\n" t t))))
 
 (defun vow-tests--process-run-input ()
   (let ((coding-system-for-write 'iso-latin-1-unix)
@@ -1239,6 +1326,26 @@
       (when (process-live-p process)
         (delete-process process)))))
 
+(defun vow-tests--process-run-coding-isolation ()
+  (let ((utf8-bytes (encode-coding-string "雪\n" 'utf-8-unix)))
+    (list (let ((coding-system-for-read 'no-conversion))
+            (vow-wait (vow-process-run '("cat") :input "雪\n") 5))
+          (let ((coding-system-for-write 'iso-latin-1-unix))
+            (vow-wait (vow-process-run '("cat") :input "雪\n"
+                                       :coding '(utf-8-unix . nil))
+                      5))
+          (let ((raw (vow-wait (vow-process-run '("cat") :input "雪\n"
+                                                :coding '(no-conversion . nil))
+                               5)))
+            (list (equal raw utf8-bytes) (multibyte-string-p raw))))))
+
+(defun vow-tests--process-run-invalid-command ()
+  (vow-tests--quietly
+    (let ((before (length (buffer-list))))
+      (list (vow-tests--outcome (vow-process-run nil))
+            (vow-tests--outcome (vow-process-run '(123)))
+            (= before (length (buffer-list)))))))
+
 (cort-deftest vow/process-run
   '((:equal (vow-tests--process-run-input) '((fulfilled "雪\n") (fulfilled "")))
     (:equal (vow-tests--process-run-no-eof) '(fulfilled "雪"))
@@ -1259,7 +1366,13 @@
     (:equal (vow-tests--process-run-cancel t) '((rejected stopped) t t nil nil))
     (:equal (vow-tests--process-run-pre-cancel) '((rejected (vow-cancelled stopped)) t))
     (:equal (vow-tests--process-run-startup-error)
-            '((rejected (error "Startup failed")) t t nil nil))))
+            '((rejected (error "Startup failed")) t t nil nil))
+    (:equal (vow-tests--process-run-coding-isolation)
+            '("雪\n" "雪\n" (t nil)))
+    (:equal (vow-tests--process-run-invalid-command)
+            '((rejected (wrong-type-argument (cons string list) nil))
+              (rejected (wrong-type-argument (cons string list) (123)))
+              t))))
 
 
 ;;; Child Emacs
@@ -1312,19 +1425,34 @@
                       (seq-difference (buffer-list) before #'eq)))))
 
 (defun vow-tests--child-message-error ()
-  (let (messages)
-    (let ((result
-           (vow-tests--outcome
-            (vow-async-start
-             (lambda ()
-               (async-send :step 1)
-               (async-send :step 2)
-               'done)
-             (lambda (message)
-               (push (plist-get message :step) messages)
-               (error "Callback failed"))))))
-      (vow-wait (vow-delay 0.01) 5)
-      (list result messages))))
+  (vow-tests--quietly
+    (let ((before-procs (process-list))
+          (before-buffers (buffer-list))
+          messages)
+      (unwind-protect
+          (let ((result
+                 (vow-tests--outcome
+                  (vow-async-start
+                   (lambda ()
+                     (async-send :step 1)
+                     (send-string-to-terminal "\n")
+                     (sleep-for 30)
+                     (async-send :step 2)
+                     'done)
+                   (lambda (message)
+                     (push (plist-get message :step) messages)
+                     (error "Callback failed"))))))
+            (vow-wait (vow-delay 0.05) 5)
+            (list result
+                  messages
+                  (seq-filter #'process-live-p
+                              (seq-difference (process-list) before-procs #'eq))
+                  (seq-filter (lambda (buffer)
+                                (string-prefix-p "*emacs" (buffer-name buffer)))
+                              (seq-difference (buffer-list) before-buffers #'eq))))
+        (dolist (proc (seq-difference (process-list) before-procs #'eq))
+          (when (process-live-p proc)
+            (delete-process proc)))))))
 
 (vow-defun vow-tests--child-await ()
   (let ((a (vow-await (vow-async-start (lambda () 20))))
@@ -1337,7 +1465,8 @@
     (:equal (vow-tests--child-exit) '(rejected (vow-child-failed exit 3)))
     (:equal (vow-tests--child-message-shaped-result) '((:async-message t :value 42) (1)))
     (:equal (vow-tests--child-no-result) '((rejected (vow-child-failed exit 0)) nil))
-    (:equal (vow-tests--child-message-error) '((rejected (error "Callback failed")) (1)))
+    (:equal (vow-tests--child-message-error)
+            '((rejected (error "Callback failed")) (1) nil nil))
     (:equal (vow-tests--child-messages) '(done (1 2)))
     (:equal (vow-wait (vow-tests--child-await) 30) 42)))
 
