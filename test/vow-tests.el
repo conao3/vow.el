@@ -240,8 +240,19 @@
           (vow-tests--outcome (vow-any (list (vow-rejected 'a) (vow-rejected 'b))))
           (vow-tests--outcome (vow-any nil)))))
 
+(defun vow-tests--combinators-reject-malformed ()
+  (vow-tests--quietly
+    (mapcar (lambda (combinator)
+              (condition-case err
+                  (vow-tests--outcome (funcall combinator 5))
+                (error (list 'signaled err))))
+            '(vow-all vow-all-settled vow-race vow-any
+                      vow-all-keyed vow-all-settled-keyed))))
+
 (cort-deftest vow/combinators
-  '((:equal (vow-tests--finally)
+  '((:equal (vow-tests--combinators-reject-malformed)
+            (make-list 6 '(rejected (wrong-type-argument sequencep 5))))
+    (:equal (vow-tests--finally)
             '((fulfilled 1) (rejected r) (rejected (error "In finally"))
               (rejected cleanup-rejected) (rejected double-rejected)
               (rejected (error "Double boom")) (ran)))
@@ -1074,6 +1085,13 @@
             (wrong-type-argument (car err)))
           (progn (vow-dispose dead-proc) 'ok))))
 
+(defun vow-tests--stack-use-nil-disposed ()
+  (let ((stack (vow-stack-new)))
+    (vow-stack-dispose stack)
+    (condition-case err
+        (vow-stack-use stack nil)
+      (vow-disposed (eq (cadr err) stack)))))
+
 (defun vow-tests--using-validation ()
   (vow-tests--quietly
     (let (buf1 buf2)
@@ -1145,7 +1163,8 @@
            (vow-all-settled-keyed `((a . nil) (b . ,(vow-rejected nil))))))))
 
 (cort-deftest vow/recent
-  '((:equal (vow-tests--try)
+  '((:eq (vow-tests--stack-use-nil-disposed) t)
+    (:equal (vow-tests--try)
             '((fulfilled 3) (fulfilled adopted) (rejected (error "Boom"))
               (called returned)))
     (:equal (vow-tests--keyed)
@@ -1352,8 +1371,15 @@
       (vow-token-cancel token '(vow-cancelled aborted))
       (vow-wait vow 5))))
 
+(defun vow-tests--token-add-non-function ()
+  (let ((token (vow-token-create)))
+    (list (condition-case err (vow-token-add token 5) (error err))
+          (vow-token-cancel token))))
+
 (cort-deftest vow/cancellation
-  '((:equal (vow-tests--token)
+  '((:equal (vow-tests--token-add-non-function)
+            '((wrong-type-argument functionp 5) nil))
+    (:equal (vow-tests--token)
             '((t nil nil) t (vow-cancelled stopped) ((vow-cancelled stopped) first late) t))
     (:equal (vow-tests--token-callback-error)
             '((error "Callback failed") t (vow-cancelled) nil))

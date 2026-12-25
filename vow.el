@@ -387,7 +387,10 @@ after calling all of them."
 (defun vow-token-add (token function)
   "Register FUNCTION to run with no arguments when TOKEN is cancelled.
 Call FUNCTION immediately if TOKEN is already cancelled.  A nil
-TOKEN is ignored.  Return FUNCTION."
+TOKEN is ignored.  Signal `wrong-type-argument' if FUNCTION is not a
+function.  Return FUNCTION."
+  (unless (functionp function)
+    (signal 'wrong-type-argument (list 'functionp function)))
   (when token
     (if (vow-token-cancelled token)
         (funcall function)
@@ -547,12 +550,14 @@ rejected.  VOWS may contain non-vow values."
 Each outcome is a plist (:status fulfilled :value VALUE) or
 \(:status rejected :reason REASON), in the order of VOWS.
 VOWS may contain non-vow values."
-  (vow-all
-   (mapcar (lambda (vow)
-             (vow-then vow
-                       (lambda (value) (list :status 'fulfilled :value value))
-                       (lambda (reason) (list :status 'rejected :reason reason))))
-           vows)))
+  (vow-try
+   (lambda ()
+     (vow-all
+      (mapcar (lambda (vow)
+                (vow-then vow
+                          (lambda (value) (list :status 'fulfilled :value value))
+                          (lambda (reason) (list :status 'rejected :reason reason))))
+              vows)))))
 
 (defun vow-race (vows)
   "Return a vow that settles like the first element of sequence VOWS to settle.
@@ -598,7 +603,7 @@ ALIST maps keys to vows or values.  The returned vow is fulfilled
 with an alist of the same keys in the same order, and rejected with
 the first rejection.  This is `Promise.allKeyed' of the Await
 Dictionary proposal (stage 3)."
-  (vow-then (vow-all (mapcar #'cdr alist))
+  (vow-then (vow-try (lambda () (vow-all (mapcar #'cdr alist))))
             (lambda (values) (cl-mapcar #'cons (mapcar #'car alist) values))))
 
 (defun vow-all-settled-keyed (alist)
@@ -607,7 +612,7 @@ ALIST maps keys to vows or values.  The returned vow is fulfilled
 with an alist of the same keys whose values are outcomes as in
 `vow-all-settled'.  This is `Promise.allSettledKeyed' of the Await
 Dictionary proposal (stage 3)."
-  (vow-then (vow-all-settled (mapcar #'cdr alist))
+  (vow-then (vow-try (lambda () (vow-all-settled (mapcar #'cdr alist))))
             (lambda (values) (cl-mapcar #'cons (mapcar #'car alist) values))))
 
 ;;; Processes
@@ -629,6 +634,8 @@ standard error output."
   "Run COMMAND asynchronously in `default-directory' and capture its output.
 COMMAND is a non-empty list of the program and its arguments.  Send
 the string INPUT when non-nil, followed by EOF unless EOF is nil.
+When INPUT is nil, standard input stays open; use an empty string to
+send only EOF to a program that reads it.
 CODING is a coding system or a pair as in `make-process'.
 Multibyte INPUT uses `utf-8-unix' when the write coding of CODING
 is nil.  When DECODE is non-nil, decode the captured output with
@@ -1305,8 +1312,11 @@ timers, markers, overlays, `vow-token' and `vow-stack'.")
 
 (defun vow-stack-use (stack resource)
   "Register RESOURCE on STACK to be disposed by `vow-dispose'.
-A nil RESOURCE is not registered.  Signal `wrong-type-argument' if
-no `vow-dispose' method applies to RESOURCE.  Return RESOURCE."
+A nil RESOURCE is not registered.  Signal `vow-disposed' if STACK is
+disposed, or `wrong-type-argument' if no `vow-dispose' method applies
+to RESOURCE.  Return RESOURCE."
+  (when (vow-stack-disposed stack)
+    (signal 'vow-disposed (list stack)))
   (when resource
     (unless (vow--disposable-p resource)
       (signal 'wrong-type-argument (list 'vow-dispose resource)))

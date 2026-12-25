@@ -250,7 +250,8 @@ place.  The default reason is =(vow-cancelled)=.
 | =(vow-token-remove TOKEN FUNCTION)=            | remove FUNCTION from the registered callbacks                         |
 
 Callbacks run synchronously with no arguments, newest first.  Removing a
-not-yet-run callback from inside an earlier callback skips it.  If a
+not-yet-run callback from inside an earlier callback skips it.
+=vow-token-add= signals =wrong-type-argument= for a non-function.  If a
 callback signals an error or quit, =vow-token-cancel= calls the
 remaining callbacks before signaling the first condition (when a
 =vow-token-timeout= timer fires, callback errors are reported via
@@ -296,7 +297,7 @@ vow with =(vow-process-failed COMMAND STATUS CODE STDERR)=.
 
 | Keyword         | Effect                                                                                                           |
 |-----------------+------------------------------------------------------------------------------------------------------------------|
-| =:input=        | Send this string to standard input and then send EOF.                                                            |
+| =:input=        | Send this string to standard input and then send EOF.  With nil, standard input stays open.                      |
 | =:eof=          | With nil, leave standard input open after sending input.                                                         |
 | =:coding=       | Set the process coding as in =make-process=.  Multibyte input defaults to =utf-8-unix= when write coding is nil. |
 | =:decode=       | Decode captured bytes using this coding system.  Use with =:coding 'no-conversion=.                              |
@@ -308,6 +309,9 @@ vow with =(vow-process-failed COMMAND STATUS CODE STDERR)=.
 #+begin_src emacs-lisp
   (vow-process-run '("cat") :input "Hello\n" :coding 'utf-8-unix)
 #+end_src
+
+=vow-process= never closes standard input.  For a program that reads
+it, call =vow-process-run= with =:input ""= to send only EOF.
 
 ** Child Emacs
 =vow-async-start= calls a function in a child Emacs with =async-start=

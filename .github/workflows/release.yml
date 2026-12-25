@@ -82,7 +82,7 @@ jobs:
           git clone --depth 1 https://github.com/conao3/keg.el.git "$HOME/.keg"
           echo "$HOME/.keg/bin" >> "$GITHUB_PATH"
       - name: Verify package
-        run: make check
+        run: make lint test
       - name: Bundle the version commit
         run: git bundle create "$RUNNER_TEMP/release.bundle" "$GITHUB_SHA..HEAD"
       - uses: actions/upload-artifact@v7.0.2

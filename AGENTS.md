@@ -9,8 +9,8 @@
 - `Keg`: package recipe and development dependencies for keg. The async package is a development dependency because `vow-async-start` requires it at call time.
 - `Makefile`: the `build`, `lint`, `test`, `version-check`, `check`, and `clean` targets.
 - `flake.nix`: the development shell (Emacs 31, GNU Make, jq, keg, elsmith), `nix run` (Emacs with the package loaded), and `nix fmt`.
-- `.github/workflows/ci.yml`: runs `make lint test` on every Emacs version in the matrix and `nix develop --command make version-check` in a dedicated `version-check` job.
-- `.github/workflows/release.yml`: on manual dispatch from master, bumps the `;; Version:` header of `vow.el` and the version in `flake.nix`, runs `make check`, pushes the commit with the tag `v<version>`, and creates the GitHub Release. Release with `gh workflow run release.yml --ref master -f version_bump=patch`; never push tags by hand.
+- `.github/workflows/ci.yml`: runs `make lint test` on every Emacs version in the matrix and `nix develop --command make version-check` in a dedicated `version-check` job. Every job has a timeout, and a new push to a pull request cancels its previous run.
+- `.github/workflows/release.yml`: on manual dispatch from master, bumps the `;; Version:` header of `vow.el` and the version in `flake.nix`, runs `make lint test`, pushes the commit with the tag `v<version>`, and creates the GitHub Release. Release with `gh workflow run release.yml --ref master -f version_bump=patch`; never push tags by hand.
 
 ## Verification
 
@@ -42,6 +42,7 @@ nix develop --command make check
 - Handlers catch errors with `(debug error)`, so `debug-on-error` still enters the debugger at the signal.
 - `vow--spawn` tracks the current buffer across steps (signaling `(vow-buffer-killed BUFFER)` in a temporary buffer if the tracked buffer was killed while waiting) and restores the caller's current buffer after each step.
 - A `quit` in an executor, a handler, or async code rejects the vow with `(quit)` and is signaled again, so that `C-g` interrupts `vow-wait` and leaves no running job's vow pending.
+- Combinators reject the returned vow when an argument is malformed; they do not signal synchronously.
 - Cancellation tokens (`vow-token-create`, `vow-token-any`, `vow-token-timeout`) pop callbacks live during `vow-token-cancel` so `vow-token-remove` from an earlier callback skips unrun callbacks, and `vow-token-timeout` reports timer-time callback errors with `display-warning`.
 - Edebug: the async macros use `def-body` in their Edebug specs. `vow--expand` takes the body out of the `edebug-enter` wrapper and runs each generator step through `vow--edebug-enter`, carrying the execution mode of one step over to the next.
 - Interactive Edebug behavior is checked with `emacs -nw` in tmux: step with SPC past an await, `g` to a breakpoint after several awaits, and an uncaught error.
