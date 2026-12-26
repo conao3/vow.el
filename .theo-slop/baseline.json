@@ -1,0 +1,196 @@
+{
+  "base": "205af0d01731b55db545239d13799cec1c8b7c64",
+  "environment": "Codex Cloud, Debian 13 x86_64, GNU Emacs 31.1 built from GNU tarball with CFLAGS=-O0 --without-all --without-x --without-native-compilation --without-makeinfo",
+  "dependencies": {
+    "ansi": [
+      "https://github.com/rejeep/ansi.el",
+      "584be727097c9e34638d8c6161560de60202fb18"
+    ],
+    "async": [
+      "https://github.com/jwiegley/emacs-async",
+      "93be69563f6f25ee48977878110de3912b1d6d72"
+    ],
+    "cort": [
+      "https://github.com/conao3/cort.el",
+      "8c32160e9462d5214a5c2b9526a1b1c6bed13985"
+    ]
+  },
+  "compile": "/tmp/vow26398/emacs-31.1/src/emacs -Q --batch -L . -L /tmp/vow26398/ansi -L /tmp/vow26398/async -L /tmp/vow26398/cort -l bytecomp --eval '(let ((byte-compile-dest-file-function (lambda (_) \"/tmp/vow26398/vow.elc\"))) (unless (byte-compile-file \"vow.el\") (kill-emacs 1)))'",
+  "compile_exit": 0,
+  "method": "Ten sequential pairs, fresh process per mode. perf_counter_ns around subprocess.run with combined output captured. Excludes build and dependency setup.",
+  "after": null,
+  "delta": null,
+  "source": {
+    "command": "/tmp/vow26398/emacs-31.1/src/emacs -Q --batch -L . -L /tmp/vow26398/ansi -L /tmp/vow26398/async -L /tmp/vow26398/cort -l ./vow.el -l test/vow-tests.el -f cort-test-run",
+    "runs": [
+      {
+        "wall_ns": 7446361985,
+        "exit": 0,
+        "tests": 130,
+        "expected": 130,
+        "failed": 0,
+        "errored": 0
+      },
+      {
+        "wall_ns": 7088812560,
+        "exit": 0,
+        "tests": 130,
+        "expected": 130,
+        "failed": 0,
+        "errored": 0
+      },
+      {
+        "wall_ns": 7516158513,
+        "exit": 0,
+        "tests": 130,
+        "expected": 130,
+        "failed": 0,
+        "errored": 0
+      },
+      {
+        "wall_ns": 6785816500,
+        "exit": 0,
+        "tests": 130,
+        "expected": 130,
+        "failed": 0,
+        "errored": 0
+      },
+      {
+        "wall_ns": 7413855290,
+        "exit": 0,
+        "tests": 130,
+        "expected": 130,
+        "failed": 0,
+        "errored": 0
+      },
+      {
+        "wall_ns": 8304994828,
+        "exit": 0,
+        "tests": 130,
+        "expected": 130,
+        "failed": 0,
+        "errored": 0
+      },
+      {
+        "wall_ns": 7174334938,
+        "exit": 0,
+        "tests": 130,
+        "expected": 130,
+        "failed": 0,
+        "errored": 0
+      },
+      {
+        "wall_ns": 7191803422,
+        "exit": 0,
+        "tests": 130,
+        "expected": 130,
+        "failed": 0,
+        "errored": 0
+      },
+      {
+        "wall_ns": 7476018745,
+        "exit": 0,
+        "tests": 130,
+        "expected": 130,
+        "failed": 0,
+        "errored": 0
+      },
+      {
+        "wall_ns": 7138099717,
+        "exit": 0,
+        "tests": 130,
+        "expected": 130,
+        "failed": 0,
+        "errored": 0
+      }
+    ],
+    "median_ns": 7302829356.0
+  },
+  "bytecode": {
+    "command": "/tmp/vow26398/emacs-31.1/src/emacs -Q --batch -L . -L /tmp/vow26398/ansi -L /tmp/vow26398/async -L /tmp/vow26398/cort -l /tmp/vow26398/vow.elc -l test/vow-tests.el -f cort-test-run",
+    "runs": [
+      {
+        "wall_ns": 4072092344,
+        "exit": 0,
+        "tests": 130,
+        "expected": 130,
+        "failed": 0,
+        "errored": 0
+      },
+      {
+        "wall_ns": 3887113758,
+        "exit": 0,
+        "tests": 130,
+        "expected": 130,
+        "failed": 0,
+        "errored": 0
+      },
+      {
+        "wall_ns": 4339326777,
+        "exit": 0,
+        "tests": 130,
+        "expected": 130,
+        "failed": 0,
+        "errored": 0
+      },
+      {
+        "wall_ns": 4554117530,
+        "exit": 0,
+        "tests": 130,
+        "expected": 130,
+        "failed": 0,
+        "errored": 0
+      },
+      {
+        "wall_ns": 4013722957,
+        "exit": 0,
+        "tests": 130,
+        "expected": 130,
+        "failed": 0,
+        "errored": 0
+      },
+      {
+        "wall_ns": 4060825812,
+        "exit": 0,
+        "tests": 130,
+        "expected": 130,
+        "failed": 0,
+        "errored": 0
+      },
+      {
+        "wall_ns": 3853988642,
+        "exit": 0,
+        "tests": 130,
+        "expected": 130,
+        "failed": 0,
+        "errored": 0
+      },
+      {
+        "wall_ns": 4533342748,
+        "exit": 0,
+        "tests": 130,
+        "expected": 130,
+        "failed": 0,
+        "errored": 0
+      },
+      {
+        "wall_ns": 4508243287,
+        "exit": 0,
+        "tests": 130,
+        "expected": 130,
+        "failed": 0,
+        "errored": 0
+      },
+      {
+        "wall_ns": 4142178411,
+        "exit": 0,
+        "tests": 130,
+        "expected": 130,
+        "failed": 0,
+        "errored": 0
+      }
+    ],
+    "median_ns": 4107135377.5
+  },
+  "paired_median_ns": 11473016288.0
+}
