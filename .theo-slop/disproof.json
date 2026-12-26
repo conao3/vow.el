@@ -1,0 +1,60 @@
+{
+  "stage": 2,
+  "auditor_commit": "f9ff68fddb1cce71b1cd01679faee9ae18994747",
+  "findings": [
+    {
+      "finding_id": "A",
+      "verdict": "disproved",
+      "evidence": "vow.el:466-483 schedules even zero via run-at-time, but 836-865 polls due timers before sleeping. Zero can skip the timed poll entirely. Tests 70/96 exercise pending adoption, 463/475/491 suspend lexical and dynamic state, and 727/750 require caller restoration or buffer death before resume. The three forms at 1782-1794 are evaluated under Edebug at 1814-1832. A due timer can run at an intervening event opportunity such as a kill hook. Baseline has no zero-delay comparison.",
+      "safe_action": "Keep all ten positive delays and instrumented forms. No blanket equivalence or measured gain."
+    },
+    {
+      "finding_id": "B",
+      "verdict": "disproved",
+      "evidence": "Tests 908 and 926 mix pending and settled inputs. The lazy iterator is already running at 924. A gate released before waiting can change interleaving with that iterator. The mapper at 939 logs both ends, while the generic method at 946-953 logs completion only and may signal. Its nine calls span normal and failing bodies, moved stacks and partial initialization. vow.el:600-617,1225-1248,1351-1372 reconstruct keys, close iterators and await each disposer on both paths. Manually serializing releases could hide concurrent starts.",
+      "safe_action": "Keep real pending inputs, unequal mapper delays and shared disposal and body timers. Do not introduce a second scheduler for these tests."
+    },
+    {
+      "finding_id": "C",
+      "verdict": "disproved",
+      "evidence": "At 189 returning the original rejection early could pass, but changing to a gate alone does not test this. An immediate pending check also passes before the cleanup handler even runs (vow.el:511-520). At 206 a single turn can miss late settlement. At 223-239 immediate rejection, ordered collection, two pending racers and eventual success after rejection exercise different subscription orders (525-597). Resolving before queued handlers run changes which inputs are pending when observed.",
+      "safe_action": "Keep the timed cases and unequal racers. Treat additional intermediate assertions as separate coverage work."
+    },
+    {
+      "finding_id": "D",
+      "verdict": "disproved",
+      "evidence": "At 310 vow-wait actively drains jobs, unlike external dispatch (vow.el:145-188,849-865). At 362 stopping on lost could miss a later spurious handled report (253-269). At 418 the unrelated wait must itself succeed despite a failing hook. At 429 a direct drain would bypass the timer-list check. At 1321 both callbacks and display-warning must run under the temporary binding (443-464). First observable progress is insufficient.",
+      "safe_action": "Retain the 10 then 25 counts, full warning observations, unrelated timer and external rescheduling check."
+    },
+    {
+      "finding_id": "E",
+      "verdict": "disproved",
+      "evidence": "vow.el:813-832 normally kills the no-result buffer in sentinel unwind cleanup. The message path at 798-812 disables delivery, deletes the process and conditionally queues a buffer kill before rejection. Both honor async-debug. Immediate inspection at 1725 would impose synchronous cleanup. A FIFO marker at 1749 orders queued jobs only, and can miss delayed process events during the existing observation window. Neither proves equivalent leak detection.",
+      "safe_action": "Keep both parent observations, message and resource checks. The separate child sleep at 1743 is vetoed under V."
+    },
+    {
+      "finding_id": "F",
+      "verdict": "disproved",
+      "evidence": "At 89 waiting on a settled vow skips draining (vow.el:849), while waiting on reaction b makes progress depend on that reaction. At 138 the identity check uses a real timer-backed vow. At 1066 a turn after finish can expose late writes because throw starts disposal without awaiting it (1462). At 1353 direct wait propagates errors suppressed by outcome at 40-46. Inlining the closure-free shell call at 1402 saves no process or wait and breaks the uniform cort helper pattern.",
+      "safe_action": "Keep the lexical helpers, direct signal check, post-throw observation and identity input."
+    },
+    {
+      "finding_id": "G",
+      "verdict": "survived",
+      "evidence": "Only the discarded liveness result survives. At 989-997 the body returns buffer-live-p after await. vow-using returns that value after cleanup (vow.el:1388-1392,1458-1463). The helper discards it and cort at 1186 sees only final nil. If the disposal probe killed the buffer at registration (1262-1278), both observations would be nil and the current test would still pass. The other proposals change failure timing. At 785-790 only caught quits count, 1074 polls for actual death, and 1498 can return on silence before exit. Forcing exit there constrains the ready/exited ordering at 695-722 and 742-764.",
+      "safe_action": "Only compare the two existing observations in order against (t nil) in vow/recent-8. Keep the await, disposal and final leak check. Exclude loop and deadline changes at 789, 1075 and 1498."
+    },
+    {
+      "finding_id": "V",
+      "verdict": "vetoed_victim_sleep",
+      "evidence": "At 289 the 10 s operation must exceed 50 ms. Tests 1248,1269,1278,1283,1294,1343,1347,1369 require cancellation or suppressed startup. The run-at-time spies at 1291 and 1340 match 30 literally (vow.el:454-483). At 1429 inherited stderr must outlive the 2 s bound and 0.1 s grace. Tests 1507 (both timings), 1529, 1537 and 1625 require termination or no launch, including injected startup error and send quit (680-706,742-766). At 1743 the child must stay alive between messages for callback failure to stop it (798-812). Natural exit can mask broken cleanup.",
+      "safe_action": "Veto every listed reduction or deletion. Keep the long timers, shell sleepers, child sleep and all cancellation, reason, registration, process and buffer assertions."
+    },
+    {
+      "finding_id": "T",
+      "verdict": "disproved",
+      "evidence": "Test 328 yields inside a draining job, exposing reentry despite the scheduling guard at vow.el:147. At 352 pending keyboard quit is delivered inside the handler. Lines 380-389 measure the median of eleven four-timer chains against 10 ms. At 662 the 6000 awaits cross a 500-job limit under depth 400. At 1357 repeated disposal probes callback retention on one source across 1000 combinations. These are test inputs.",
+      "safe_action": "Uphold the audit keep recommendation. Reject shortening, sampling changes or removal."
+    }
+  ]
+}
