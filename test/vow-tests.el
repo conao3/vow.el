@@ -988,13 +988,14 @@
 
 (defun vow-tests--using-buffer ()
   (let (buffer)
-    (vow-wait
-     (vow-async
-       (vow-using ((b (generate-new-buffer " vow-tests-using")))
-         (setq buffer b)
-         (vow-await nil)
-         (buffer-live-p b))))
-    (buffer-live-p buffer)))
+    (list
+     (vow-wait
+      (vow-async
+        (vow-using ((b (generate-new-buffer " vow-tests-using")))
+          (setq buffer b)
+          (vow-await nil)
+          (buffer-live-p b))))
+     (buffer-live-p buffer))))
 
 (defun vow-tests--stack ()
   (vow-tests--quietly
@@ -1183,7 +1184,7 @@
               (rejected (error "Body") (body c-value b a))
               (rejected (error "Dispose bad") (body c-value bad a))))
     (:equal (vow-tests--using-nil-resource) '((nil present) (init present)))
-    (:eq (vow-tests--using-buffer) nil)
+    (:equal (vow-tests--using-buffer) '(t nil))
     (:equal (vow-tests--stack)
             '((fulfilled nil) (deferred adopted used) t vow-disposed (fulfilled nil)
               (rejected (vow-suppressed (error "First") (error "Second")))))
