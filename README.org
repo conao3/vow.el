@@ -6,475 +6,84 @@
 
 #+html: <p align="center"><a href="https://elispore.conao3.com/?q=repo:conao3/vow.el"><img src="https://img.shields.io/badge/elispore-vow.el-c96442" alt="Elispore"></a> <a href="https://github.com/conao3/vow.el/releases/latest"><img src="https://img.shields.io/github/v/release/conao3/vow.el" alt="Latest release"></a> <a href="https://github.com/conao3/vow.el/actions/workflows/ci.yml"><img src="https://github.com/conao3/vow.el/actions/workflows/ci.yml/badge.svg?branch=master" alt="CI"></a> <a href="LICENSE"><img src="https://img.shields.io/github/license/conao3/vow.el" alt="License: GPL-3.0"></a> <a href="vow.el"><img src="https://img.shields.io/badge/Emacs-31.1%2B-7F5AB6" alt="Emacs 31.1+"></a> <a href="https://github.com/conao3/vow.el/stargazers"><img src="https://img.shields.io/github/stars/conao3/vow.el?style=flat" alt="GitHub stars"></a></p>
 
-#+html: <p align="center"><a href="#description">Description</a> | <a href="#install">Install</a> | <a href="#usage">Usage</a> | <a href="#customize">Customize</a> | <a href="#contribution">Contribution</a> | <a href="#license">License</a></p>
+#+html: <p align="center"><a href="#quick-start">Quick start</a> | <a href="#before-and-after">Before and after</a> | <a href="#capabilities">Capabilities</a> | <a href="#documentation">Documentation</a> | <a href="#license">License</a></p>
 
 #+html: <h1>vow.el</h1>
 
-* Description
-Chaining asynchronous commands or timers in Emacs Lisp with
-=make-process= nests logic inside sentinels, scatters temporary buffer
-cleanup across callbacks, and splits =condition-case= and
-=with-current-buffer= across separate stack frames.
+Chaining asynchronous =make-process= calls and timers in Emacs Lisp nests sentinels, scatters temporary buffer cleanup, and breaks =condition-case= and =with-current-buffer= across callback frames. =vow.el= provides Promises/A+ vows and =vow-defun= / =vow-await= on top of bundled =generator.el= for Emacs 31.1+ with zero required external dependencies. Across every =vow-await= suspension point, Emacs preserves the current buffer, dynamic bindings, =condition-case=, =unwind-protect=, and Edebug stepping.
 
-Write asynchronous Emacs Lisp from top to bottom instead.  vow provides
-promises that follow the [[https://promisesaplus.com][Promises/A+]] specification and async/await built
-on Emacs's bundled =generator.el=, with zero required external
-dependencies and full Edebug support.
+* Quick start
+
+Requires Emacs 31.1+ (optional =async= package for =vow-async-start=). Install from GitHub via =:vc= or =package-vc-install= (not on MELPA):
 
 #+begin_src emacs-lisp
-  (vow-defun my-system-summary ()
-    (let ((kernel (string-trim (vow-await (vow-process "uname" "-s"))))
-          (arch (string-trim (vow-await (vow-process "uname" "-m")))))
-      (format "%s/%s" kernel arch)))
+(use-package vow
+  :vc (:url "https://github.com/conao3/vow.el"))
 
-  (vow-wait (my-system-summary))
+;; or interactively:
+;; (package-vc-install "https://github.com/conao3/vow.el")
 #+end_src
 
-Before (nested =make-process= sentinels and manual buffer cleanup):
+Run an external command asynchronously and await its output:
 
 #+begin_src emacs-lisp
-  (defun my-rev-branch-callbacks (on-success on-error)
-    (let ((buf1 (generate-new-buffer " *git-branch*")))
-      (make-process
-       :name "git-branch" :buffer buf1
-       :command '("git" "rev-parse" "--abbrev-ref" "HEAD")
-       :sentinel
-       (lambda (p1 _)
-         (unless (process-live-p p1)
-           (if (not (and (eq (process-status p1) 'exit)
-                         (zerop (process-exit-status p1))))
-               (progn (kill-buffer buf1)
-                      (funcall on-error (process-exit-status p1)))
-             (let ((branch (with-current-buffer buf1 (string-trim (buffer-string))))
-                   (buf2 (generate-new-buffer " *git-rev*")))
-               (kill-buffer buf1)
-               (make-process
-                :name "git-rev" :buffer buf2
-                :command '("git" "rev-parse" "--short" "HEAD")
-                :sentinel
-                (lambda (p2 _)
-                  (unless (process-live-p p2)
-                    (unwind-protect
-                        (if (and (eq (process-status p2) 'exit)
-                                 (zerop (process-exit-status p2)))
-                            (funcall on-success
-                                     (format "%s@%s" branch
-                                             (with-current-buffer buf2
-                                               (string-trim (buffer-string)))))
-                          (funcall on-error (process-exit-status p2)))
-                      (kill-buffer buf2))))))))))))
+(require 'vow)
+
+(vow-defun my-git-head ()
+  (let ((res (vow-await (vow-process "git" "rev-parse" "--short" "HEAD"))))
+    (string-trim (plist-get res :stdout))))
+
+(vow-wait (my-git-head))
 #+end_src
 
-After (=vow-defun=, =vow-await=, and standard =condition-case=):
+* Before and after
+
+** Before: nested =make-process= sentinel and manual buffer cleanup
 
 #+begin_src emacs-lisp
-  (vow-defun my-rev-branch ()
-    (condition-case err
-        (let ((branch (string-trim
-                       (vow-await (vow-process "git" "rev-parse" "--abbrev-ref" "HEAD"))))
-              (rev (string-trim
-                    (vow-await (vow-process "git" "rev-parse" "--short" "HEAD")))))
-          (format "%s@%s" branch rev))
-      (vow-process-failed
-       (message "git failed: %S" err)
-       nil)))
+(let ((buf (generate-new-buffer " *git*")))
+  (make-process
+   :name "git-branch" :buffer buf
+   :command '("git" "rev-parse" "--abbrev-ref" "HEAD")
+   :sentinel
+   (lambda (proc _event)
+     (when (memq (process-status proc) '(exit signal))
+       (unwind-protect
+           (if (= (process-exit-status proc) 0)
+               (message "Branch: %s"
+                        (with-current-buffer buf
+                          (string-trim (buffer-string))))
+             (message "git failed"))
+         (kill-buffer buf))))))
 #+end_src
 
-The name =vow= is a 3-letter synonym for /promise/, chosen to keep
-function prefixes (=vow-then=, =vow-await=) short in Emacs Lisp without
-colliding with existing =promise= packages.
-
-* Install
-vow requires Emacs 31.1 or later and has no required external
-dependencies.
-
-With [[https://github.com/conao3/leaf.el][leaf]]:
+** After: =vow-defun=, =vow-await=, and standard =condition-case=
 
 #+begin_src emacs-lisp
-  (leaf vow
-    :vc (:url "https://github.com/conao3/vow.el"))
+(vow-defun my-show-branch ()
+  (condition-case err
+      (let ((res (vow-await
+                  (vow-process "git" "rev-parse" "--abbrev-ref" "HEAD"))))
+        (message "Branch: %s" (string-trim (plist-get res :stdout))))
+    (error (message "git failed: %s" (error-message-string err)))))
+
+(my-show-branch)
 #+end_src
 
-With built-in =package-vc-install= or =use-package=:
+* Capabilities
 
-#+begin_src emacs-lisp
-  (package-vc-install "https://github.com/conao3/vow.el")
+| Area | Highlights |
+|------+------------|
+| Promises/A+ core | =vow-new=, =vow-then=, =vow-catch=, =vow-finally=, =vow-all=, =vow-race=, =vow-all-settled=, =vow-any= |
+| Async/await | =vow-defun=, =vow-lambda=, =vow-await= preserving buffer, dynamic bindings, =condition-case=, and =unwind-protect= |
+| Processes and workers | =vow-process= for external commands and optional =vow-async-start= for child Emacs workers |
+| Cancellation and cleanup | Cancellation tokens and disposable resource stacks via =vow-using= |
+| Debugging | Full Edebug stepping inside =vow-defun= bodies and a typed error hierarchy |
 
-  (use-package vow
-    :vc (:url "https://github.com/conao3/vow.el"))
-#+end_src
+* Documentation
 
-Install the optional [[https://github.com/jwiegley/emacs-async][async]] package only when calling =vow-async-start=.
-
-* Usage
-** Vows
-A vow is =pending=, =fulfilled= or =rejected=, and settles only once.
-Handlers always run asynchronously, in the order they were registered,
-from a job queue drained by a timer.
-
-#+begin_src emacs-lisp
-  (vow-new (lambda (resolve reject)
-             (run-at-time 1 nil resolve "done")))
-
-  (vow-then (vow-delay 1 2)
-            (lambda (value) (* value 10))            ; on fulfilled
-            (lambda (reason) (message "%S" reason))) ; on rejected
-#+end_src
-
-A rejection reason is usually an error object =(ERROR-SYMBOL . DATA)=.
-An error signaled in an executor or a handler rejects the vow with that
-error object.  A handler or =resolve= call given another vow (=vow-p=)
-adopts its state (Promises/A+ 2.3.3 adoption applies specifically to
-=vow= objects, and cycles reject with =(vow-cycle)=).  If the
-corresponding handler is missing or is not a function, =vow-then= passes
-through the original value or rejection reason.  Inspect a vow with
-=vow-p=, =vow-state=, and =vow-value=; do not mutate its slots with
-=setf=.
-
-| Function                                            | Returns                                                                           |
-|-----------------------------------------------------+-----------------------------------------------------------------------------------|
-| =(vow-new EXECUTOR)=                                | a vow; EXECUTOR is called with RESOLVE and REJECT                                 |
-| =(vow-with-resolvers)=                              | a list =(VOW RESOLVE REJECT)=                                                     |
-| =(vow-resolved &optional VALUE)=                    | a fulfilled vow, or VALUE itself when it is a vow                                 |
-| =(vow-rejected &optional REASON)=                   | a rejected vow                                                                    |
-| =(vow-p OBJECT)=                                    | non-nil if OBJECT is a vow                                                        |
-| =(vow-state VOW)=                                   | one of =pending=, =fulfilled=, or =rejected= (read-only)                          |
-| =(vow-value VOW)=                                   | the fulfilled value or rejection reason of VOW (read-only)                        |
-| =(vow-delay SECONDS &optional VALUE TOKEN)=         | a vow fulfilled with VALUE after SECONDS or rejected if TOKEN is cancelled        |
-| =(vow-try FUNCTION &rest ARGS)=                     | a vow for the value of FUNCTION called at once                                    |
-| =(vow-then VOW &optional ON-FULFILLED ON-REJECTED)= | a vow for the result of the handler                                               |
-| =(vow-catch VOW ON-REJECTED)=                       | =(vow-then VOW nil ON-REJECTED)=                                                  |
-| =(vow-finally VOW FUNCTION)=                        | a vow that settles like VOW after FUNCTION runs                                   |
-| =(vow-all VOWS)=                                    | a vow for the list of values of sequence VOWS; rejects on the first rejection     |
-| =(vow-all-settled VOWS)=                            | a vow for plists =(:status fulfilled :value V)= or =(:status rejected :reason R)= |
-| =(vow-race VOWS)=                                   | a vow that settles like the first element of sequence VOWS to settle              |
-| =(vow-any VOWS)=                                    | a vow for the first fulfilled value; =(vow-aggregate REASONS)= when all reject    |
-| =(vow-all-keyed ALIST)=                             | a vow for ALIST with its values awaited                                           |
-| =(vow-all-settled-keyed ALIST)=                     | a vow for ALIST with the outcomes of its values                                   |
-| =(vow-from-async ITEMS &optional FUNCTION)=         | a vow for the list of ITEMS awaited one by one                                    |
-| =(vow-process PROGRAM &rest ARGS)=                  | a vow for the standard output of PROGRAM run with ARGS                            |
-| =(vow-process-run COMMAND &key ...)=                | a vow for the output of COMMAND, with options for stdin, coding, and cancellation |
-| =(vow-async-start FUNCTION &optional ON-MESSAGE)=   | a vow for the value of FUNCTION called in a child Emacs                           |
-| =(vow-wait VOW &optional TIMEOUT)=                  | the value of VOW, waiting synchronously while timers and processes run            |
-| =(vow-wait-while-no-input VOW &optional TIMEOUT)=   | the value of VOW, waiting synchronously while there is no input                   |
-
-=vow-wait-while-no-input= signals =vow-interrupted= when input is
-pending or arrives during the wait, and signals =quit= on =C-g=.  Both
-wait functions drain any already-queued jobs first and signal
-=(vow-timeout TIMEOUT)= if TIMEOUT seconds elapse before the vow
-settles.
-
-Pressing =C-g= while =vow-wait= is idle between jobs interrupts
-=vow-wait= and leaves the vow pending in the background; pass a
-=vow-token= when you want cancellation to stop the underlying delay or
-process as well.  A =C-g= signaled inside a running job rejects that
-job's vow with =(quit)= and re-signals =quit=.
-
-In batch scripts (=emacs --batch=), call =vow-wait= on the final vow
-before the script ends; otherwise Emacs exits before timer-scheduled
-jobs run.
-
-** Async and await
-=vow-defun=, =vow-lambda= and =vow-async= define code that returns a vow.
-The code runs at once until its first =vow-await=, and =vow-await= waits
-for a vow without blocking Emacs.  A rejected vow signals its reason at
-=vow-await=, so =condition-case= (including =nil= error variables and
-=:success= handlers) and =unwind-protect= work as usual.
-
-#+begin_src emacs-lisp
-  (vow-defun my-command ()
-    "Fetch a page and show its length."
-    (interactive)
-    (let ((body (vow-await (my-fetch "https://example.com"))))
-      (message "%d characters" (length body))))
-
-  (vow-async
-    (dotimes (i 3)
-      (vow-await (vow-delay 1))
-      (message "tick %d" i)))
-#+end_src
-
-To autoload an interactive command defined with =vow-defun=, write an
-explicit =autoload= cookie so the generated autoload file does not
-require =vow= before the command runs:
-
-#+begin_src emacs-lisp
-  ;;;###autoload (autoload 'my-command "my-package" "Fetch a page and show its length." t)
-  (vow-defun my-command ()
-    "Fetch a page and show its length."
-    (interactive)
-    ...)
-#+end_src
-
-=vow-await= and =vow-using= can only be expanded inside =vow-defun=,
-=vow-lambda= or =vow-async=.  =vow-await= cannot appear inside a nested
-lambda (=mapcar=, =seq-doseq= and other forms that take a function) or a
-cleanup form of =unwind-protect=; macro expansion signals an error for
-them.  Use =dolist=, =dotimes=, =while=, =cl-loop= or =vow-from-async=
-to await in a loop, and =vow-using= for async cleanup.
-
-The current buffer is kept across =vow-await=: the code resumes in the
-buffer that was current when it started waiting, and the caller's
-current buffer does not change.  =with-current-buffer=,
-=with-temp-buffer=, =save-current-buffer= and =save-excursion= work
-around =vow-await=.  When the buffer is killed while the code waits,
-=vow-await= signals =(vow-buffer-killed BUFFER)= in a temporary buffer.
-A handler can switch to a live buffer to continue there on the next
-await.
-
-Enclosing =vow-await= in =save-restriction= signals an error at macro
-expansion.  Apply narrowing in synchronous sections before or after the
-await.  =save-match-data= can enclose =vow-await=.  While it waits, other
-code can see or replace its match data.  When the block exits, it
-restores the match data saved on entry.  Keep matching and reading its
-results together in a synchronous =save-match-data= block.
-
-A dynamic binding made around =vow-await= is in effect only while the
-async code runs, and it is made again when the code resumes.
-
-** Cancellation
-A token can cancel any number of delays, processes, or operations that
-register a callback.  Cancelling it again leaves the first reason in
-place.  The default reason is =(vow-cancelled)=.
-
-| Function                                       | Returns or does                                                       |
-|------------------------------------------------+-----------------------------------------------------------------------|
-| =(vow-token-create)=                           | return a new uncancelled token                                        |
-| =(vow-token-any TOKENS)=                       | cancel a new token when any input token cancels                       |
-| =(vow-token-timeout SECONDS &optional REASON)= | cancel a new token after SECONDS; default reason =(vow-timeout SECONDS)= |
-| =(vow-token-p OBJECT)=                         | return non-nil if OBJECT is a token                                   |
-| =(vow-token-cancelled TOKEN)=                  | return non-nil if TOKEN was cancelled                                 |
-| =(vow-token-reason TOKEN)=                     | return the cancellation reason, or nil before cancellation            |
-| =(vow-token-cancel TOKEN &optional REASON)=    | record REASON and call the registered callbacks                       |
-| =(vow-token-add TOKEN FUNCTION)=               | register FUNCTION and return it, calling it immediately if cancelled  |
-| =(vow-token-remove TOKEN FUNCTION)=            | remove FUNCTION from the registered callbacks                         |
-
-Callbacks run synchronously with no arguments, newest first.  Removing a
-not-yet-run callback from inside an earlier callback skips it.
-=vow-token-add= signals =wrong-type-argument= for a non-function.  If a
-callback signals an error or quit, =vow-token-cancel= calls the
-remaining callbacks before signaling the first condition (when a
-=vow-token-timeout= timer fires, callback errors are reported via
-=display-warning=).  The cancel, add, and remove functions accept nil in
-place of a token.  A token can also be registered with =vow-using= or
-=vow-stack-use= to cancel it on disposal.
-
-#+begin_src emacs-lisp
-  (let* ((token (vow-token-create))
-         (delay (vow-delay 30 "done" token)))
-    (vow-catch delay (lambda (reason) (message "%S" reason)))
-    (vow-token-cancel token))
-#+end_src
-
-Combine a caller's cancellation token with a deadline using
-=vow-token-any=.  Cancelling or disposing the combined token detaches
-its callbacks from the input tokens without cancelling them.  Always
-dispose both the deadline token and the =vow-token-any= token (for
-example with =vow-using= or =vow-dispose=) when the operation finishes
-so outstanding timers and callbacks on long-lived caller tokens do not
-accumulate.
-
-#+begin_src emacs-lisp
-  (vow-defun my-run-with-deadline (command caller-token)
-    (vow-using ((deadline (vow-token-timeout 5))
-                (token (vow-token-any (list caller-token deadline))))
-      (vow-await (vow-process-run command :token token))))
-#+end_src
-
-** Processes
-=vow-process= runs a program asynchronously and returns a vow for its
-standard output.
-
-#+begin_src emacs-lisp
-  (vow-defun my-branch ()
-    (string-trim (vow-await (vow-process "git" "branch" "--show-current"))))
-#+end_src
-
-=vow-process-run= takes a non-empty list of the program and its
-arguments.  Both functions run the program in =default-directory= and
-fulfill the vow when it exits with code 0.  A failed exit rejects the
-vow with =(vow-process-failed COMMAND STATUS CODE STDERR)=.
-
-| Keyword         | Effect                                                                                                           |
-|-----------------+------------------------------------------------------------------------------------------------------------------|
-| =:input=        | Send this string to standard input and then send EOF.  With nil, standard input stays open.                      |
-| =:eof=          | With nil, leave standard input open after sending input.                                                         |
-| =:coding=       | Set the process coding as in =make-process=.  Multibyte input defaults to =utf-8-unix= when write coding is nil. |
-| =:decode=       | Decode captured bytes using this coding system.  Use with =:coding 'no-conversion=.                              |
-| =:stderr=       | Defaults to t.  With nil, combine standard error and output in the returned string or the failure's STDERR field. |
-| =:file-handler= | Enable file name handlers, including TRAMP.                                                                      |
-| =:make-process= | Start the process with this function, using =make-process= keywords.                                             |
-| =:token=        | Stop the process and reject with the token's reason when cancelled.  An already cancelled token prevents startup. |
-
-#+begin_src emacs-lisp
-  (vow-process-run '("cat") :input "Hello\n" :coding 'utf-8-unix)
-#+end_src
-
-=vow-process= never closes standard input.  For a program that reads
-it, call =vow-process-run= with =:input ""= to send only EOF.
-
-** Child Emacs
-=vow-async-start= calls a function in a child Emacs with =async-start=
-of the [[https://github.com/jwiegley/emacs-async][async]] package, and returns a vow for its value.  The function
-runs in parallel with Emacs, so heavy work does not block it.  Install
-the async package to use =vow-async-start=; the rest of vow does not
-need it.
-
-#+begin_src emacs-lisp
-  (vow-defun my-count-lines (file)
-    (vow-await
-     (vow-async-start
-      (lambda ()
-        (with-temp-buffer
-          (insert-file-contents file)
-          (count-lines (point-min) (point-max)))))))
-#+end_src
-
-The function and its value pass between the two Emacs processes as
-printed text, so they must be printable and readable.  A closure takes
-copies of the values it captures, and the child cannot change the
-variables of the parent.  An error signaled in the child rejects the vow
-with that error, and an abnormal or result-less exit of the child
-rejects it with =(vow-child-failed STATUS CODE)=.  ON-MESSAGE is called
-with each message the child sends with =async-send=; an error or quit in
-ON-MESSAGE rejects the vow and stops the child Emacs.
-
-** Resources
-=vow-using= implements =await using=.  It binds resources with 2-element
-=(VAR INIT)= or 3-element =(VAR INIT DISPOSER)= clauses, runs its body,
-and disposes resources in reverse order.  It awaits each disposal when
-the body returns or signals an error or quit.  A nonlocal throw starts
-disposal and continues immediately.  Use it inside async code.
-
-#+begin_src emacs-lisp
-  (vow-defun my-download (url)
-    (vow-using ((buffer (generate-new-buffer " *download*"))
-                (conn (my-open url) #'my-close)) ; a disposer of your own
-      (vow-await (my-read conn buffer))
-      (with-current-buffer buffer (buffer-string))))
-#+end_src
-
-A resource is disposed by the generic function =vow-dispose=, or by the
-disposer function given in its binding.  =vow-dispose= kills a live
-buffer, deletes a live process or an overlay, cancels a timer or a
-token, and makes a marker point nowhere; define a method for your own
-types.  A nil resource is skipped; registering a non-nil resource
-without an applicable =vow-dispose= method signals =wrong-type-argument=
-immediately.  When a disposal fails, its rejection reason replaces any
-previous reason, and =(vow-suppressed NEW-ERROR PREVIOUS-ERROR)= keeps
-both reasons, including =nil=.
-
-A =vow-stack= is =AsyncDisposableStack=, for resources that are not
-known in advance.
-
-| Function                                 | Does                                                      |
-|------------------------------------------+-----------------------------------------------------------|
-| =(vow-stack-new)=                        | return a new empty stack                                  |
-| =(vow-stack-p OBJECT)=                   | return non-nil if OBJECT is a =vow-stack=                 |
-| =(vow-stack-use STACK RESOURCE)=         | register RESOURCE for =vow-dispose= and return it         |
-| =(vow-stack-adopt STACK VALUE FUNCTION)= | register VALUE to be disposed by FUNCTION and return it   |
-| =(vow-stack-defer STACK FUNCTION)=       | register FUNCTION to be called on disposal                |
-| =(vow-stack-move STACK)=                 | move the resources to a new stack and mark STACK disposed |
-| =(vow-stack-dispose STACK)=              | dispose the resources, newest first, and return a vow     |
-| =(vow-stack-disposed STACK)=             | non-nil after STACK was disposed or moved                 |
-
-** ECMAScript correspondence
-vow follows the Promise and async function features of ECMAScript up to
-ECMAScript 2027, and the Await Dictionary proposal at stage 3.
-
-| ECMAScript                                               | Edition | vow                                                 |
-|----------------------------------------------------------+---------+-----------------------------------------------------|
-| =new Promise(executor)=                                  |    2015 | =vow-new=                                           |
-| =Promise.resolve=, =Promise.reject=                      |    2015 | =vow-resolved=, =vow-rejected=                      |
-| =then=, =catch=                                          |    2015 | =vow-then=, =vow-catch=                             |
-| =Promise.all=, =Promise.race=                            |    2015 | =vow-all=, =vow-race=                               |
-| =async function=, =await=                                |    2017 | =vow-defun=, =vow-lambda=, =vow-async=, =vow-await= |
-| =finally=                                                |    2018 | =vow-finally=                                       |
-| =Promise.allSettled=                                     |    2020 | =vow-all-settled=                                   |
-| =Promise.any=, =AggregateError=                          |    2021 | =vow-any=, =vow-aggregate=                          |
-| top-level =await=                                        |    2022 | =vow-wait= (synchronous blocking wait)              |
-| =Promise.withResolvers=                                  |    2024 | =vow-with-resolvers=                                |
-| =Promise.try=                                            |    2025 | =vow-try=                                           |
-| =Array.fromAsync=                                        |    2026 | =vow-from-async=                                    |
-| =await using=, =AsyncDisposableStack=, =SuppressedError= |    2027 | =vow-using=, =vow-stack-new=, =vow-suppressed=      |
-| =Promise.allKeyed=, =Promise.allSettledKeyed=            | stage 3 | =vow-all-keyed=, =vow-all-settled-keyed=            |
-
-Unlike JavaScript's module-level =await= (which suspends module
-evaluation asynchronously), =vow-wait= blocks the current call
-synchronously while allowing timers and process output to run.
-
-** Edebug
-Instrument async code with =C-u C-M-x= (=edebug-defun=) as usual.
-Stepping continues after each =vow-await= once the awaited vow
-settles.  The execution mode carries over, so =g= and =c= run through
-the awaits to the next breakpoint, and an uncaught error stops at the
-form that signals it.
-
-=e= (=edebug-eval-expression=) reads local variables only before the
-first =vow-await=.  =generator.el= renames the local variables of the
-async body, so after a resume, read their values from the results
-that Edebug shows while stepping.
-
-** Errors
-| Error                | Error data                                      | Signaled or used when                                                 |
-|----------------------+-------------------------------------------------+-----------------------------------------------------------------------|
-| =vow-rejected=       | =(vow-rejected REASON)=                         | a vow rejected with a non-error REASON is awaited or waited           |
-| =vow-cycle=          | =(vow-cycle)=                                   | resolving a vow would create an adoption cycle (the rejection reason) |
-| =vow-aggregate=      | =(vow-aggregate REASONS)=                       | all vows given to =vow-any= are rejected (the rejection reason)       |
-| =vow-timeout=        | =(vow-timeout SECONDS)=                         | a wait function or =vow-token-timeout= reaches its deadline           |
-| =vow-interrupted=    | =(vow-interrupted)=                             | input interrupts =vow-wait-while-no-input=                            |
-| =vow-cancelled=      | =(vow-cancelled)=                               | a token cancels an operation with its default reason                  |
-| =vow-buffer-killed=  | =(vow-buffer-killed BUFFER)=                    | the buffer of async code was killed while it waited                   |
-| =vow-suppressed=     | =(vow-suppressed NEW-ERROR PREVIOUS-ERROR)=     | a disposal failed after another failure (the error object)            |
-| =vow-disposed=       | =(vow-disposed STACK)=                          | a disposed or moved =vow-stack= is used                               |
-| =vow-process-failed= | =(vow-process-failed COMMAND STATUS CODE STDERR)= | a program run by =vow-process= or =vow-process-run= exits abnormally |
-| =vow-child-failed=   | =(vow-child-failed STATUS CODE)=                | the child Emacs of =vow-async-start= exits without returning a result |
-
-All of them inherit from =vow-error=.  Note that =vow-rejected= names
-both the constructor function =(vow-rejected &optional REASON)= and the
-error condition signaled when awaiting a non-error rejection reason.
-
-* Customize
-- =vow-drain-limit= (default 1000): the maximum number of jobs that one
-  drain of the job queue runs.  The rest run from the next timer, so
-  that Emacs can redisplay and read input between drains.
-- =vow-unhandled-rejection-function= (default
-  =vow-warn-unhandled-rejection=): the function called with a vow
-  rejected without a rejection handler.  nil turns the report off.
-
-* Contribution
-Development uses [[https://nixos.org][Nix]] and [[https://github.com/conao3/keg.el][keg]].
-
-#+begin_src shell
-  nix develop                       # Enter the development shell
-  make check                        # Run lint, test and version-check
-  nix run                           # Start Emacs with vow loaded
-  nix fmt                           # Format the Nix files
-#+end_src
-
-To release, run the release workflow on master.  It bumps the version
-in =vow.el= and =flake.nix=, tags =v<version>= and creates the GitHub
-Release.
-
-#+begin_src shell
-  gh workflow run release.yml --ref master -f version_bump=patch
-#+end_src
+- [[file:docs/guide.org][docs/guide.org]]: Complete =async/await= guide, cancellation tokens, processes, child Emacs workers, =vow-using= disposable stacks, ECMAScript correspondence, Edebug, error hierarchy, and customization.
 
 * License
-#+begin_example
-  General Public License Version 3 (GPLv3)
-  Copyright (c) Naoya Yamashita - https://conao3.com
-  https://github.com/conao3/vow.el/blob/master/LICENSE
-#+end_example
 
-* Author
-- Naoya Yamashita ([[https://github.com/conao3][conao3]])
-
-* Related projects
-- [[https://github.com/chuntaro/emacs-promise][emacs-promise]] by chuntaro: Promises/A+ for Emacs.  Inspired vow's
-  Promises/A+ API; vow is written from scratch on Emacs 31.1 and its
-  bundled =generator.el=.
-- [[https://github.com/chuntaro/emacs-async-await][emacs-async-await]] by chuntaro: async/await for Emacs, built on
-  emacs-promise and [[https://github.com/doublep/iter2][iter2]].
-- [[https://elpa.gnu.org/packages/futur.html][futur]] by Stefan Monnier: a GNU ELPA library for asynchronous
-  computations composed with futures.
+Licensed under the GNU General Public License v3.0. See [[file:LICENSE][LICENSE]] for details.
