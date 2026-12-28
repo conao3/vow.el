@@ -3,6 +3,17 @@
 
 Detailed guide for ~async/await~, cancellation, processes, child Emacs workers, resources, debugging, and customization in ~vow.el~. See [[file:../README.org][README.org]] for quick start.
 
+** Vows
+A vow is =pending=, =fulfilled= or =rejected=, and settles only once.
+Use =vow-p= to test whether an object is a vow, =vow-state= to read its
+state, and =vow-value= to read its fulfilled value or rejection reason.
+Do not mutate a vow's slots with =setf=.
+
+A handler or =resolve= call given another vow adopts its state, and
+adoption cycles reject with =(vow-cycle)=.  If the corresponding handler
+is missing or is not a function, =vow-then= passes through the original
+value or rejection reason.
+
 ** Async and await
 =vow-defun=, =vow-lambda= and =vow-async= define code that returns a vow.
 The code runs at once until its first =vow-await=, and =vow-await= waits
@@ -62,9 +73,9 @@ A dynamic binding made around =vow-await= is in effect only while the
 async code runs, and it is made again when the code resumes.
 
 ** Cancellation
-A token can cancel any number of delays, processes, or operations that
-register a callback.  Cancelling it again leaves the first reason in
-place.  The default reason is =(vow-cancelled)=.
+A =vow-token= can cancel any number of delays, processes, or operations
+that register a callback.  Cancelling it again leaves the first reason
+in place.  The default reason is =(vow-cancelled)=.
 
 | Function                                       | Returns or does                                                       |
 |------------------------------------------------+-----------------------------------------------------------------------|

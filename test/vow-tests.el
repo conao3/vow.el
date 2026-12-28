@@ -1858,10 +1858,24 @@
 
 ;;; Documentation parity
 
-(defun vow-tests--readme-path ()
+(defun vow-tests--doc-path (file)
   (expand-file-name
-   "README.org"
+   file
    (file-name-directory (or (locate-library "vow.el") default-directory))))
+
+(defun vow-tests--doc-paths ()
+  (mapcar #'vow-tests--doc-path '("README.org" "docs/guide.org")))
+
+(defun vow-tests--doc-contains-p (regexp)
+  (catch 'found
+    (dolist (path (vow-tests--doc-paths))
+      (with-temp-buffer
+        (emacs-lisp-mode)
+        (insert-file-contents path)
+        (goto-char (point-min))
+        (when (re-search-forward regexp nil t)
+          (throw 'found t))))
+    nil))
 
 (defun vow-tests--public-symbol-defined-p (sym)
   (and sym
@@ -1870,48 +1884,45 @@
            (and (get sym 'error-conditions) t)
            (and (fboundp 'cl-find-class) (cl-find-class sym) t))))
 
-(defun vow-tests--readme-covers-public-symbols ()
-  (with-temp-buffer
-    (emacs-lisp-mode)
-    (insert-file-contents (vow-tests--readme-path))
-    (let (missing)
-      (mapatoms
-       (lambda (sym)
-         (let ((name (symbol-name sym)))
-           (when (and (string-prefix-p "vow-" name)
-                      (not (string-prefix-p "vow-tests-" name))
-                      (not (string-search "--" name))
-                      (vow-tests--public-symbol-defined-p sym))
-             (goto-char (point-min))
-             (unless (re-search-forward
-                      (concat "\\(?:\\`\\|[^[:alnum:]-]\\)" (regexp-quote name) "\\(?:\\'\\|[^[:alnum:]-]\\)") nil t)
-               (push name missing))))))
-      (sort missing #'string<))))
+(defun vow-tests--docs-cover-public-symbols ()
+  (let (missing)
+    (mapatoms
+     (lambda (sym)
+       (let ((name (symbol-name sym)))
+         (when (and (string-prefix-p "vow-" name)
+                    (not (string-prefix-p "vow-tests-" name))
+                    (not (string-search "--" name))
+                    (vow-tests--public-symbol-defined-p sym)
+                    (not (vow-tests--doc-contains-p
+                          (concat "\\(?:\\`\\|[^[:alnum:]-]\\)" (regexp-quote name) "\\(?:\\'\\|[^[:alnum:]-]\\)"))))
+           (push name missing)))))
+    (sort missing #'string<)))
 
-(defun vow-tests--readme-table-symbols-defined ()
-  (with-temp-buffer
-    (emacs-lisp-mode)
-    (insert-file-contents (vow-tests--readme-path))
-    (let (unknown)
-      (goto-char (point-min))
-      (while (not (eobp))
-        (let ((line (buffer-substring-no-properties
-                     (line-beginning-position) (line-end-position))))
-          (when (and (string-match-p "\\`[ \t]*|" line)
-                     (not (string-match-p "\\`[ \t]*|-" line)))
-            (let ((start 0))
-              (while (string-match "\\(?:\\`\\|[^[:alnum:]-]\\)\\(vow-[[:alnum:]-]+\\)" line start)
-                (let* ((name (match-string 1 line))
-                       (sym (intern-soft name)))
-                  (setq start (match-end 0))
-                  (unless (vow-tests--public-symbol-defined-p sym)
-                    (push name unknown)))))))
-        (forward-line 1))
-      (sort (seq-uniq unknown) #'string<))))
+(defun vow-tests--docs-table-symbols-defined ()
+  (let (unknown)
+    (dolist (path (vow-tests--doc-paths))
+      (with-temp-buffer
+        (emacs-lisp-mode)
+        (insert-file-contents path)
+        (goto-char (point-min))
+        (while (not (eobp))
+          (let ((line (buffer-substring-no-properties
+                       (line-beginning-position) (line-end-position))))
+            (when (and (string-match-p "\\`[ \t]*|" line)
+                       (not (string-match-p "\\`[ \t]*|-" line)))
+              (let ((start 0))
+                (while (string-match "\\(?:\\`\\|[^[:alnum:]-]\\)\\(vow-[[:alnum:]-]+\\)" line start)
+                  (let* ((name (match-string 1 line))
+                         (sym (intern-soft name)))
+                    (setq start (match-end 0))
+                    (unless (vow-tests--public-symbol-defined-p sym)
+                      (push name unknown)))))))
+          (forward-line 1))))
+    (sort (seq-uniq unknown) #'string<)))
 
 (defun vow-tests--readme-nav-anchors ()
   (with-temp-buffer
-    (insert-file-contents (vow-tests--readme-path))
+    (insert-file-contents (vow-tests--doc-path "README.org"))
     (let (headings broken)
       (goto-char (point-min))
       (while (re-search-forward "^\\*+ +\\(.+\\)$" nil t)
@@ -1928,8 +1939,8 @@
       (nreverse broken))))
 
 (cort-deftest vow/docs
-  '((:equal (vow-tests--readme-covers-public-symbols) nil)
-    (:equal (vow-tests--readme-table-symbols-defined) nil)
+  '((:equal (vow-tests--docs-cover-public-symbols) nil)
+    (:equal (vow-tests--docs-table-symbols-defined) nil)
     (:equal (vow-tests--readme-nav-anchors) nil)))
 
 ;;; vow-tests.el ends here
